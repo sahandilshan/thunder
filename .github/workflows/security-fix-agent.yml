@@ -214,7 +214,7 @@ jobs:
         run: echo "time=$(date +%s)" >> "$GITHUB_OUTPUT"
       - name: Run Codex
         id: codex
-        uses: openai/codex-action@bdf19a4a223ec2549a3e2274a0cf61556bc07675 # v1.13
+        uses: openai/codex-action@306c6a196a99dcc6582530c396a19d2672d5e9ec # v1.14
         env:
           pnpm_config_cache_dir: /tmp/security-fix/pnpm-cache
           pnpm_config_store_dir: /tmp/security-fix/pnpm-store
