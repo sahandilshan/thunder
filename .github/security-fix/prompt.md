@@ -39,7 +39,7 @@ Upstream review enforces these on every override a change touches, including one
 ## Verify before you finish
 
 - After your edits, `pnpm install --lockfile-only` must leave `pnpm-lock.yaml` unchanged.
-- `pnpm audit --json --ignore-registry-errors --audit-level=high`, the command upstream CI runs, must no longer report the advisories you were asked to fix and must not report any advisory that `{{CONTEXT_DIR}}/audit.json` does not already list. Other advisories already in that file are handled elsewhere; leave them alone. It may still report them only when `status` is `waiting_for_release`, or when pnpm cannot resolve the complete change; then quote pnpm's error in `notes`.
+- `pnpm audit --json --ignore-registry-errors --audit-level=high`, the command upstream CI runs, must no longer report the advisories you were asked to fix, and your change must not add any. Other advisories that the unchanged commit has too are handled elsewhere; leave them alone. `{{CONTEXT_DIR}}/audit.json` lists those known when this run started. If the audit reports one that file does not list, it was either added by your change or published since: run `mkdir -p {{CONTEXT_DIR}}/unchanged && git archive {{BASE_SHA}} | tar -x -C {{CONTEXT_DIR}}/unchanged` and the same audit command in that directory. If that reports it too, your change did not add it. The audit may still report the advisories you were asked to fix only when `status` is `waiting_for_release`, or when pnpm cannot resolve the complete change; then quote pnpm's error in `notes`.
 - `node {{TOOLS_DIR}}/lint-overrides.mjs --repo . --base {{BASE_SHA}}` reports no problems.
 
 ## Final answer

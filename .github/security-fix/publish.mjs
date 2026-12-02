@@ -284,8 +284,10 @@ export function reportedAdvisories(audit) {
 }
 
 /**
- * The fix passes the audit when the targeted advisories are gone and it adds none. Advisories that were
- * already reported and are handled elsewhere (for example by another open PR) may remain.
+ * The fix passes the audit when the targeted advisories are gone and it adds none. before and after are audits of the
+ * same commit without and with the change, taken together in the publish job, so an advisory published while the agent
+ * worked is in both. Advisories the commit has without the change too are handled elsewhere (for example by another open
+ * PR or the next run) and may remain.
  */
 export function auditCheck(before, after, targets) {
   const was = reportedAdvisories(before);
@@ -395,7 +397,7 @@ export function decide({ summary, agentOutcome, result, guard, checks, patchSize
   if (checks.audit !== "pass") {
     if (audit?.remaining?.length) reasons.push(`pnpm audit still reports ${audit.remaining.join(", ")}.`);
     if (audit?.introduced?.length) reasons.push(`The change adds ${audit.introduced.join(", ")}.`);
-    if (!audit) reasons.push("The audit after the change could not run.");
+    if (!audit) reasons.push("The audits with and without the change could not both run.");
   }
   if (checks.lint !== "pass") reasons.push(...(lint?.problems?.length ? lint.problems : ["The override conventions check did not run."]));
   if (result.status !== "fixed") reasons.push(`The agent reported ${result.status}.`);

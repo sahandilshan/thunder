@@ -1,0 +1,11 @@
+# Retry settings for the model provider of the security fix agent. The workflow installs this file as
+# /etc/codex/config.toml, which Codex merges with codex-home/config.toml. They cannot go into
+# codex-config.toml: codex-action appends its own table for this provider there, and TOML allows a
+# table only once. The action also rejects provider settings in codex-args.
+
+[model_providers.codex-action-responses-proxy]
+# When Azure reports its rate limit in a response, or the connection fails, Codex repeats that
+# request and keeps the agent's work. It waits 0.2 s, then twice as long each time, so the default of
+# 5 retries gives up after about 6 s. With 10 it waits up to 205 s in total, long enough for Azure's
+# one-minute limit to renew more than once.
+stream_max_retries = 10

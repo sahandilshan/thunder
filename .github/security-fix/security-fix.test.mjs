@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -908,6 +908,104 @@ test("the agent job starts from the open pull request's change, whatever main di
   assert.ok(readFileSync(join(dir, "behind", "security-fix.patch"), "utf8").includes("dep fix"), "the patch keeps the pull request's change");
 });
 
+test("the publish job blames the change only for advisories the unchanged commit does not have", () => {
+  const script = workflowYaml().jobs.publish.steps.find((step) => step.name === "Re-check the change in a clean checkout").run;
+  // The advisories of 2026-12-01: minimatch was known when the run started, ws was published while the agent worked.
+  const MINIMATCH = "GHSA-cf2h-pxjq-68xw", WS = "GHSA-37g9-w4hg-h9qr";
+  const recheck = (name, { fix, registry, broken = [] }) => {
+    const dir = mkdtempSync(join(tmpdir(), `recheck-${name}-`));
+    const env = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.com",
+    };
+    const repo = join(dir, "repo");
+    const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env });
+    mkdirSync(repo);
+    git("init", "-q", "-b", "main");
+    writeFileSync(join(repo, "pnpm-lock.yaml"), "minimatch@3.1.5\nws@8.20.0\n");
+    writeFileSync(join(repo, "pnpm-workspace.yaml"), "packages:\n  - docs\n");
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const sha = git("rev-parse", "HEAD").trim();
+    mkdirSync(join(dir, "output"));
+    writeFileSync(join(repo, "pnpm-lock.yaml"), fix);
+    writeFileSync(join(dir, "output", "security-fix.patch"), git("diff", "--binary"));
+    git("checkout", "-q", "--", ".");
+    const automation = join(dir, "automation", ".github", "security-fix");
+    mkdirSync(automation, { recursive: true });
+    for (const file of ["guard.mjs", "lint-overrides.mjs", "publish.mjs"]) copyFileSync(join(here, file), join(automation, file));
+    // A stand-in for pnpm: audit reports the advisories of the lockfile's packages that are published by that audit.
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(
+      join(dir, "bin", "pnpm"),
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+if (process.argv[2] !== "audit") process.exit(0);
+const calls = ${JSON.stringify(join(dir, "calls"))};
+fs.appendFileSync(calls, process.cwd() + "\\n");
+const audit = fs.readFileSync(calls, "utf8").trim().split("\\n").length;
+if (${JSON.stringify(broken)}.includes(audit)) { console.log("The registry did not answer"); process.exit(0); }
+const lock = fs.readFileSync("pnpm-lock.yaml", "utf8");
+const found = ${JSON.stringify(registry)}.filter((entry) => audit >= (entry.fromAudit ?? 1) && lock.includes(entry.version));
+console.log(JSON.stringify({ advisories: Object.fromEntries(found.map((entry, i) => [i, { github_advisory_id: entry.id, severity: "high" }])) }));
+process.exit(found.length ? 1 : 0);
+`,
+    );
+    writeFileSync(join(dir, "bin", "sleep"), "#!/bin/sh\n");
+    for (const tool of ["pnpm", "sleep"]) chmodSync(join(dir, "bin", tool), 0o755);
+    const result = spawnSync("bash", ["-e", "-c", script], { cwd: dir, encoding: "utf8", env: { ...env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, RUNNER_TEMP: dir, SHA: sha, TARGETS: MINIMATCH } });
+    assert.equal(result.status, 0, result.stderr);
+    // Like publish.mjs decide, which reads a missing or empty report as null.
+    const report = (file) => (existsSync(join(dir, file)) ? JSON.parse(readFileSync(join(dir, file), "utf8") || "null") : null);
+    const [checks, audit, guard, lint] = ["checks.json", "audit-check.json", "guard.json", "lint.json"].map(report);
+    assert.equal(git("diff", "--cached", "--name-only").trim(), "pnpm-lock.yaml", "the change is still staged for the commit step");
+    const decision = decide({ summary: { requested: [MINIMATCH], targets: [MINIMATCH], missing: [], existing: [] }, agentOutcome: "success", result: fixed, guard, checks, patchSize: 10, lint, audit });
+    return { checks, audit, decision, body: renderBody({ result: fixed, guard, runUrl: "https://run", audit, lint, targets: [MINIMATCH] }) };
+  };
+  const known = { id: MINIMATCH, version: "minimatch@3.1.5" };
+  const published = { id: WS, version: "ws@8.20.0" };
+
+  const during = recheck("during", { fix: "minimatch@3.1.6\nws@8.20.0\n", registry: [known, published] });
+  assert.deepEqual([during.checks, during.audit.introduced, during.audit.unrelated], [passing, [], [WS]], "published while the agent worked");
+  assert.deepEqual([during.decision.action, during.decision.status], ["pr", "pr_open"]);
+  assert.match(during.body, new RegExp(`${WS} is still reported on the base commit and not fixed by this pull request`));
+
+  const between = recheck("between", { fix: "minimatch@3.1.6\nws@8.20.0\n", registry: [known, { ...published, fromAudit: 2 }] });
+  assert.deepEqual([between.checks.audit, between.audit.introduced], ["pass", []], "published between the job's two audits");
+
+  const adds = recheck("adds", { fix: "minimatch@3.1.6\nws@8.21.0\n", registry: [known, { ...published, version: "ws@8.21.0" }] });
+  assert.deepEqual([adds.checks.audit, adds.audit.introduced], ["fail", [WS]], "the change brings in an affected version");
+  assert.deepEqual([adds.decision.action, adds.decision.status, adds.decision.reasons.at(-1)], ["branch", "needs_review", `The change adds ${WS}.`]);
+
+  const flaky = recheck("flaky", { fix: "minimatch@3.1.6\nws@8.20.0\n", registry: [known, published], broken: [1, 3, 4] });
+  assert.deepEqual([flaky.checks.audit, flaky.decision.status], ["pass", "pr_open"], "a registry error is tried again");
+  for (const broken of [[1, 2, 3], [2, 3, 4]]) {
+    const failed = recheck("failed", { fix: "minimatch@3.1.6\nws@8.20.0\n", registry: [known], broken });
+    assert.deepEqual([failed.checks.audit, failed.audit], ["fail", null], `audits ${broken} gave no report`);
+    assert.deepEqual([failed.decision.action, failed.decision.reasons.at(-1)], ["branch", "The audits with and without the change could not both run."]);
+  }
+});
+
+test("Codex waits for Azure's one-minute rate limit to renew, well within the agent job's time limit", () => {
+  const config = readFileSync(join(here, "codex-system-config.toml"), "utf8");
+  // The table codex-action v1.14 writes for its provider; Codex merges the two files by this name.
+  assert.deepEqual(config.match(/^\[.*\]$/gm), ["[model_providers.codex-action-responses-proxy]"]);
+  const retries = Number(config.match(/^stream_max_retries = (\d+)$/m)[1]);
+  // Codex 0.160.0 waits 200 ms before the first retry and doubles that each time, give or take 10%.
+  const waits = Array.from({ length: retries }, (_, i) => 0.2 * 2 ** i);
+  const total = waits.reduce((sum, wait) => sum + wait, 0);
+  assert.ok(total * 0.9 > 120, `${total} s covers two renewals`);
+  assert.ok(total * 1.1 < 5 * 60, `${total} s leaves 10 of the 15 minutes for the fix`);
+
+  const steps = workflowYaml().jobs.agent.steps;
+  const install = steps.findIndex((step) => /^sudo install -D -m 644 automation\/\.github\/security-fix\/codex-system-config\.toml \/etc\/codex\/config\.toml$/m.test(step.run ?? ""));
+  const codex = steps.findIndex((step) => step.name === "Run Codex");
+  assert.ok(install >= 0 && install < codex, "installed before the action drops sudo");
+  assert.equal(steps[codex].with["codex-version"], "0.160.0", "check Codex's retry delays and config layers again when this changes");
+});
+
 test("Chat messages that need someone to act mention everyone in the space", () => {
   const mention = ["pr_open", "pr_updated", "needs_review", "marker_update", "waiting_for_release", "failed"];
   // Nothing to act on, or reported elsewhere: the monitor mentions everyone about the advisory itself.
@@ -929,4 +1027,10 @@ test("the prompt asks for the complete fix the skill describes, even when it nee
   assert.match(prompt, /only when `status` is `waiting_for_release`, or when pnpm cannot resolve the complete change/);
   assert.doesNotMatch(prompt, /`needs_review` with `notes` saying what blocks/);
   assert.match(prompt, /Never add `auditConfig\.ignoreGhsas` or `minimumReleaseAgeExclude` entries/);
+});
+
+test("the prompt tells the agent how to recognize an advisory published while it works", () => {
+  const prompt = readFileSync(join(here, "prompt.md"), "utf8");
+  assert.match(prompt, /it was either added by your change or published since/);
+  assert.match(prompt, /git archive \{\{BASE_SHA\}\} \| tar -x -C \{\{CONTEXT_DIR\}\}\/unchanged/);
 });
