@@ -1,20 +1,22 @@
 name: Security fix agent
-run-name: "Security fix: ${{ inputs.advisories }}${{ inputs.dry_run && ' (dry run)' || '' }}"
+# The cooldown reads the advisories, the base branch and the mode from earlier runs' titles.
+run-name: "Security fix: ${{ inputs.advisories }} on ${{ inputs.base_branch }}${{ inputs.dry_run && ' (dry run)' || '' }}"
 
-# Started by the Apps Script security monitor when upstream main reports a new high or critical
-# npm advisory. Codex (Azure OpenAI) prepares the fix in a job that has read-only repository access
+# Started by the Apps Script security monitor when upstream main or a release branch (such as 1.2.x) reports a new
+# high or critical npm advisory. Codex (Azure OpenAI) prepares the fix in a job that has read-only repository access
 # and network access only to the npm registry. A separate job without the model key re-checks the
 # change and opens a pull request on upstream, or pushes a branch for a maintainer to review. While the
-# agent's own pull request is open, a new fix is added to it as one commit instead of a second pull request.
-# Limits: an advisory is not retried within 20 hours in the same mode, the agent runs at most
-# SECURITY_FIX_DAILY_LIMIT (default 6) times in 24 hours and does not start once its tokens in 24 hours
-# reach SECURITY_FIX_DAILY_TOKEN_BUDGET (default 1,000,000), and the agent job stops after 15 minutes.
+# agent's own pull request into the same branch is open, a new fix is added to it as one commit instead of a second
+# pull request. Limits: an advisory is not retried on a branch within 20 hours in the same mode, the agent does not
+# start once it ran SECURITY_FIX_DAILY_LIMIT (default 6) times in 24 hours or its tokens in 24 hours reach
+# SECURITY_FIX_DAILY_TOKEN_BUDGET (default 1,000,000), counting every branch, and the agent job stops after 15 minutes.
+# Runs for different branches that start together each pass these checks before the others count.
 
 on:
   workflow_dispatch:
     inputs:
       advisories:
-        description: Comma-separated GHSA IDs reported by upstream main's audit
+        description: Comma-separated GHSA IDs reported by the base branch's audit
         required: true
         type: string
       ref:
@@ -37,8 +39,11 @@ on:
 permissions:
   contents: read
 
+# Runs for one base branch do not overlap, because each builds on the agent's open pull request into that branch. GitHub
+# keeps one of them waiting at most: a newer one replaces it. Runs for different branches share nothing but the run
+# limits, so the monitor can start them together.
 concurrency:
-  group: security-fix-agent
+  group: security-fix-agent-${{ inputs.base_branch }}
   cancel-in-progress: false
 
 env:
@@ -199,16 +204,26 @@ jobs:
           OPEN_PR: ${{ needs.check.outputs.open_pr }}
           OPEN_PR_ADVISORIES: ${{ needs.check.outputs.open_pr_advisories }}
           OPEN_PR_APPLIED: ${{ steps.open_pr.outputs.applied }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
         run: |
           # Codex may only write inside the checkout and temporary directories.
-          mkdir -p "$RUNNER_TEMP/codex-home" /tmp/security-fix/context /tmp/security-fix/tools /tmp/security-fix/pnpm-cache /tmp/security-fix/pnpm-store /tmp/security-fix/npm-cache
+          mkdir -p "$RUNNER_TEMP/codex-home" /tmp/security-fix/context /tmp/security-fix/tools /tmp/security-fix/skills /tmp/security-fix/pnpm-cache /tmp/security-fix/pnpm-store /tmp/security-fix/npm-cache
           cp automation/.github/security-fix/codex-config.toml "$RUNNER_TEMP/codex-home/config.toml"
           sudo install -D -m 644 automation/.github/security-fix/codex-system-config.toml /etc/codex/config.toml
           cp "$RUNNER_TEMP/context/audit.json" /tmp/security-fix/context/audit.json
           cp automation/.github/security-fix/lint-overrides.mjs /tmp/security-fix/tools/lint-overrides.mjs
+          # The skills come from upstream main for every branch: release branches were cut before they existed. They
+          # link to each other by relative path, so both keep their directory names. pipefail stops the job when
+          # main no longer has one of them.
+          set -o pipefail
+          git -C repo fetch --no-tags --quiet origin "+refs/heads/main:refs/security-fix/main"
+          echo "Skills from upstream main at $(git -C repo rev-parse refs/security-fix/main)"
+          git -C repo archive refs/security-fix/main .agent/skills/fix-npm-vulnerability .agent/skills/prune-npm-overrides \
+            | tar -x --strip-components=2 -C /tmp/security-fix/skills
           node automation/.github/security-fix/publish.mjs prompt \
             --template automation/.github/security-fix/prompt.md --out security-fix-prompt.md \
-            --advisories "$TARGETS" --context /tmp/security-fix/context --tools /tmp/security-fix/tools --sha "$SHA" \
+            --advisories "$TARGETS" --context /tmp/security-fix/context --tools /tmp/security-fix/tools --skills /tmp/security-fix/skills \
+            --sha "$SHA" --base-branch "$BASE_BRANCH" \
             --open-pr "$OPEN_PR" --open-pr-advisories "$OPEN_PR_ADVISORIES" --open-pr-applied "$OPEN_PR_APPLIED"
       - name: Note the start time
         id: start
@@ -419,6 +434,17 @@ jobs:
             jq -n --arg labels "$LABELS" '{labels: ($labels | split(",") | map(gsub("^ +| +$"; "")) | map(select(length > 0)))}' \
               | gh api -X POST "repos/$UPSTREAM/issues/${url##*/}/labels" --input - > /dev/null || echo "::warning::Could not add labels $LABELS"
           fi
+      # Upstream forward-ports a pull request merged into a release branch to every newer branch and main, unless the
+      # boxes in its Forward-port comment are cleared. Each branch gets its own fix from its own lockfile, so the agent
+      # clears them. Reported in the Chat message when it cannot.
+      - name: Uncheck the forward-port targets
+        id: forward_port
+        if: steps.pr.outcome == 'success' && steps.decide.outputs.forward_port == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_PR_TOKEN }}
+          URL: ${{ steps.pr.outputs.url }}
+        run: node automation/.github/security-fix/publish.mjs forward-port --pr "${URL##*/}"
       - name: Notify Google Chat
         id: notify
         # Cooldown, daily-limit and token-budget skips stay out of Chat. The Apps Script monitor reports the first two
@@ -428,10 +454,16 @@ jobs:
           GOOGLE_CHAT_SECURITY_WEBHOOK: ${{ secrets.GOOGLE_CHAT_SECURITY_WEBHOOK }}
           STATUS: ${{ (steps.push.outcome == 'failure' || steps.pr.outcome == 'failure') && 'failed' || steps.decide.outputs.status }}
           ADVISORIES: ${{ steps.decide.outputs.advisories }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
           URL: ${{ steps.pr.outputs.url || steps.push.outputs.url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
           DETAIL: ${{ steps.decide.outputs.detail }}
+          FORWARD_PORT: ${{ steps.forward_port.outputs.note }}
         run: |
-          node automation/.github/security-fix/publish.mjs notify --status "$STATUS" --advisories "$ADVISORIES" --url "$URL" --detail "$DETAIL"
+          # The forward-port note comes first, because Chat may cut a long detail.
+          detail=$DETAIL
+          [[ -z "$FORWARD_PORT" ]] || detail="$FORWARD_PORT${detail:+$'\n'$detail}"
+          node automation/.github/security-fix/publish.mjs notify --status "$STATUS" --advisories "$ADVISORIES" --base-branch "$BASE_BRANCH" \
+            --url "$URL" --detail "$detail"
           echo "notified=true" >> "$GITHUB_OUTPUT"
       # Posted by the run that used up the budget or, when that message is missing, by the first run the budget
       # holds back; the run summary records it so later runs stay quiet. It needs the decision because the summary
@@ -466,12 +498,13 @@ jobs:
           URL: ${{ steps.pr.outputs.url || steps.push.outputs.url }}
           DRY_RUN: ${{ inputs.dry_run }}
           FORCE: ${{ inputs.force }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
           BUDGET_NOTIFIED: ${{ steps.budget_notify.outcome == 'success' }}
         run: |
           mkdir -p "$RUNNER_TEMP/summary"
           node automation/.github/security-fix/publish.mjs summary --decision "$RUNNER_TEMP/decision.json" --run-id "$GITHUB_RUN_ID" \
-            --dry-run "$DRY_RUN" --force "$FORCE" --status "$STATUS" --url "$URL" --budget-notified "$BUDGET_NOTIFIED" \
-            --out "$RUNNER_TEMP/summary/summary.json"
+            --dry-run "$DRY_RUN" --force "$FORCE" --base-branch "$BASE_BRANCH" --status "$STATUS" --url "$URL" \
+            --budget-notified "$BUDGET_NOTIFIED" --out "$RUNNER_TEMP/summary/summary.json"
       # Read by the Apps Script monitor, which records each run in the sheet's "Fix runs" tab.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always() && steps.decide.outcome == 'success'
@@ -541,6 +574,9 @@ jobs:
         env:
           GOOGLE_CHAT_SECURITY_WEBHOOK: ${{ secrets.GOOGLE_CHAT_SECURITY_WEBHOOK }}
           ADVISORIES: ${{ inputs.advisories }}
+          BASE_BRANCH: ${{ inputs.base_branch }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DETAIL: "The run stopped before it finished. Check job: ${{ needs.check.result }}, agent job: ${{ needs.agent.result }}, publish job: ${{ needs.publish.result }}."
-        run: node automation/.github/security-fix/publish.mjs notify --status failed --advisories "$ADVISORIES" --url "$RUN_URL" --detail "$DETAIL"
+        run: |
+          node automation/.github/security-fix/publish.mjs notify --status failed --advisories "$ADVISORIES" --base-branch "$BASE_BRANCH" \
+            --url "$RUN_URL" --detail "$DETAIL"

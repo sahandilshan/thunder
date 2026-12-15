@@ -8,6 +8,7 @@
 //   budget   says whether this run reports that the daily token budget is used up
 //   summary  writes the run summary that the Apps Script monitor records in its sheet
 //   notify   posts the outcome to Google Chat
+//   forward-port  unchecks the forward-port targets of a pull request into a release branch
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,8 +39,16 @@ const MENTION_STATUSES = ["pr_open", "pr_updated", "needs_review", "marker_updat
 // What a maintainer does with a branch that needs review. Placed before the other reasons, which Chat may cut.
 const TRACKING_STEP = "If it adds an override, create the tracking issue the fix-npm-vulnerability skill asks for and add it as a `# Tracking:` line.";
 const REVIEW_STEPS = `Review the branch. ${TRACKING_STEP} Then open the pull request from the link.`;
+// Upstream's forward-port workflow copies a pull request merged into a release branch to every newer one and main, unless
+// its comment's checkbox for that branch is cleared. The agent fixes each branch from its own lockfile, so its pull
+// requests keep every box clear.
+const FORWARD_PORT_STEP = "uncheck every branch in its Forward-port comment, because the agent fixes each branch separately.";
 // Google Chat's mention of every member of the space.
 const MENTION_ALL = "<users/all>";
+// Upstream release branches, named as upstream's forward-port workflow names them.
+const RELEASE_BRANCH = /^\d+\.\d+\.x$/;
+const FORWARD_PORT_MARKER = "<!-- thunderid-forward-port-targets -->";
+const FORWARD_PORT_AUTHOR = "github-actions[bot]";
 
 const STATUS_TEXT = {
   pr_open: "Opened a pull request. Review it before it is merged.",
@@ -47,8 +56,8 @@ const STATUS_TEXT = {
   needs_review: "Needs a maintainer decision, such as a major version bump or a new override. Nothing was opened or updated automatically; the details below say what to do.",
   marker_update: "An open pull request already fixes these advisories, but the agent may not update it. Add them to its security-fix-agent marker line.",
   waiting_for_release: "No usable fixed release yet: none is published, or it is too new for pnpm's release-age rule. Nothing was changed.",
-  not_reported: "Upstream main no longer reports this advisory. Nothing to fix.",
-  pr_exists: "An open upstream pull request already mentions this advisory. Nothing was changed.",
+  not_reported: "The branch no longer reports this advisory. Nothing to fix.",
+  pr_exists: "An open upstream pull request into this branch already mentions this advisory. Nothing was changed.",
   failed: "The fix did not pass the checks. Inspect the workflow run.",
   cooldown: "The agent already worked on this advisory in the last 20 hours. Nothing was changed.",
   daily_limit: "The agent reached its daily run limit. Nothing was changed.",
@@ -80,9 +89,35 @@ export function parseLimit(value, name, fallback) {
 const fallbackTokens = (codexStarted) => (codexStarted ? UNKNOWN_RUN_TOKENS : 0);
 const sumTokens = (ran) => ran.reduce((sum, run) => sum + run.tokens, 0);
 
-/** Advisory IDs in a run title such as "Security fix: GHSA-a,GHSA-b (dry run)". */
+/** Advisory IDs in a run title such as "Security fix: GHSA-a,GHSA-b on 1.0.x (dry run)". */
 export function titleAdvisories(title) {
   return (String(title ?? "").match(/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/gi) ?? []).map((id) => `GHSA${id.slice(4).toLowerCase()}`);
+}
+
+/** The base branch in a run title such as "Security fix: GHSA-a on 1.0.x (dry run)". Older titles have none: main. */
+export function titleBranch(title) {
+  return String(title ?? "").match(/ on ([A-Za-z0-9._/-]+)(?: \(dry run\))?$/)?.[1] ?? "main";
+}
+
+/** Whether a branch is an upstream release branch such as 1.2.x. */
+export function isReleaseBranch(branch) {
+  return RELEASE_BRANCH.test(String(branch ?? ""));
+}
+
+const BRANCH_PREFIX = /^\[\d+\.\d+\.x\]\s*/;
+
+/**
+ * A pull request title, with the "[1.2.x] " prefix upstream gives pull requests into a release branch. Upstream's
+ * commits do not carry it, so the commit gets the title without it.
+ */
+export function branchTitle(title, baseBranch) {
+  const text = String(title).replace(BRANCH_PREFIX, "");
+  return isReleaseBranch(baseBranch) ? `[${baseBranch}] ${text}` : text;
+}
+
+/** A forward-port comment with every branch unchecked, so merging the pull request ports it nowhere. */
+export function uncheckForwardPort(body) {
+  return String(body).replace(/^(\s*[-*]\s+)\[[xX]\](\s+`[^`]+`)/gm, "$1[ ]$2");
 }
 
 /**
@@ -148,12 +183,13 @@ export function openPrNote({ number, advisories, applied }) {
 /**
  * Applies the run limits to the advisories that still need a fix. runs are earlier runs of this workflow:
  * {id, startedAt, title, url, agentRan, codexStarted, tokens, budgetNotified, forced}, where startedAt is the start of the
- * run's latest attempt. The cooldown holds back every advisory a run of the same mode requested when its agent ran,
- * so a dry run never holds back a live fix. The daily limit counts every run in which the agent ran, because each one
- * costs tokens. The cooldown comes before the budget, so a run started again and again keeps showing up as a
+ * run's latest attempt. The cooldown holds back every advisory a run of the same mode and base branch requested when its
+ * agent ran, so a dry run never holds back a live fix and a fix on one branch never holds back the same advisory on
+ * another. The daily limit and the token budget count every run in which the agent ran, on any branch, because each
+ * one costs tokens. The cooldown comes before the budget, so a run started again and again keeps showing up as a
  * cooldown skip, which the Apps Script monitor reports.
  */
-export function applyLimits(ids, runs, { now, currentRunId, dryRun, dailyLimit, tokenBudget, force }) {
+export function applyLimits(ids, runs, { now, currentRunId, dryRun, dailyLimit, tokenBudget, force, baseBranch = "main" }) {
   const window = runs.filter((run) => String(run.id) !== String(currentRunId) && now - Date.parse(run.startedAt) < LIMIT_WINDOW_MS);
   const ran = window.filter((run) => run.agentRan).map((run) => ({ startedAt: run.startedAt, tokens: run.tokens ?? fallbackTokens(run.codexStarted) }));
   const agentRuns = ran.length;
@@ -170,6 +206,7 @@ export function applyLimits(ids, runs, { now, currentRunId, dryRun, dailyLimit, 
         run.agentRan &&
         now - Date.parse(run.startedAt) < COOLDOWN_MS &&
         /\(dry run\)/.test(run.title) === dryRun &&
+        titleBranch(run.title) === baseBranch &&
         titleAdvisories(run.title).includes(id),
     );
     if (recent) cooldown.push({ id, url: recent.url });
@@ -359,9 +396,11 @@ Prepared by the ThunderID security fix agent ([workflow run](${runUrl})). A main
 
 /**
  * Chooses the outcome. action is "pr" (push a branch and open a PR, or update the agent's open PR when
- * decision.update is set), "branch" (push a branch for a maintainer to review) or "none".
+ * decision.update is set), "branch" (push a branch for a maintainer to review) or "none". On a release branch, the steps
+ * for a branch also say to clear the forward-port targets of the pull request a maintainer opens from it.
  */
-export function decide({ summary, agentOutcome, result, guard, checks, patchSize, lint, audit, addsChange }) {
+export function decide({ summary, agentOutcome, result, guard, checks, patchSize, lint, audit, addsChange, baseBranch = "main" }) {
+  const release = isReleaseBranch(baseBranch);
   if (!summary.targets.length) {
     if (summary.limited) return { action: "none", status: "daily_limit", reasons: [`${summary.agentRuns} agent runs in the last 24 hours.`] };
     if (summary.overBudget) {
@@ -403,7 +442,10 @@ export function decide({ summary, agentOutcome, result, guard, checks, patchSize
   if (result.status !== "fixed") reasons.push(`The agent reported ${result.status}.`);
   const ready = guard.verdict === "auto" && checks.audit === "pass" && checks.lint === "pass" && result.status === "fixed";
   const pr = summary.openPr;
-  if (!pr) return ready ? { action: "pr", status: "pr_open", reasons } : { action: "branch", status: "needs_review", reasons: [REVIEW_STEPS, ...reasons] };
+  if (!pr) {
+    if (ready) return { action: "pr", status: "pr_open", reasons };
+    return { action: "branch", status: "needs_review", reasons: [release ? `${REVIEW_STEPS} After opening it, ${FORWARD_PORT_STEP}` : REVIEW_STEPS, ...reasons] };
+  }
   // The agent said fixed but changed nothing, and the open pull request does not pass: a branch would only repeat it.
   if (addsChange === false && !ready) return { action: "none", status: "failed", reasons: [...reasons, `The agent changed nothing on top of #${pr.number}.`] };
   // The open pull request already fixes everything, but the agent may not update it.
@@ -423,7 +465,8 @@ export function decide({ summary, agentOutcome, result, guard, checks, patchSize
   const why = pr.locked
     ? `#${pr.number} ${pr.lockReason ?? "has commits the agent did not make"}, so it was not updated. This branch contains its change and the new fix; use it to update #${pr.number}.`
     : `This branch contains the change from #${pr.number}, which was not updated. Push it to the branch of #${pr.number}, or close #${pr.number} when you open it, so only one fix stays open.`;
-  return { action: "branch", status: "needs_review", reasons: [why, TRACKING_STEP, ...reasons] };
+  const steps = release ? [TRACKING_STEP, `If you open a new pull request from it, ${FORWARD_PORT_STEP}`] : [TRACKING_STEP];
+  return { action: "branch", status: "needs_review", reasons: [why, ...steps, ...reasons] };
 }
 
 function args(argv) {
@@ -494,7 +537,8 @@ function runJobs(repo, runId) {
  * This workflow's runs whose latest attempt started in the last 24 hours. A run re-run by hand keeps its creation
  * time and can be re-run for 30 days, so the listing reaches back that far. With the created filter GitHub lists at
  * most 1,000 runs, far more than this workflow starts in 30 days. The current run is listed without its jobs, for
- * its start time.
+ * its start time. A run for another branch can still be going: it has no summary yet, so its agent counts toward the
+ * daily run limit and its tokens count once it finishes.
  */
 function earlierRuns(repo, currentRunId) {
   const since = new Date(Date.now() - 30 * 24 * HOUR).toISOString();
@@ -503,7 +547,7 @@ function earlierRuns(repo, currentRunId) {
     "--paginate",
     `repos/${repo}/actions/workflows/${WORKFLOW}/runs?per_page=100&created=${encodeURIComponent(`>=${since}`)}`,
     "--jq",
-    ".workflow_runs[] | {id, startedAt: (.run_started_at // .created_at), title: .display_title, url: .html_url}",
+    '.workflow_runs[] | {id, startedAt: (.run_started_at // .created_at), title: .display_title, url: .html_url, finished: (.status == "completed")}',
   ])
     .split("\n")
     .filter(Boolean)
@@ -512,12 +556,12 @@ function earlierRuns(repo, currentRunId) {
   return runs.map((run) => {
     if (String(run.id) === String(currentRunId)) return run;
     const { agentRan, codexStarted, publishRan } = runJobs(repo, run.id);
-    const summary = publishRan ? runSummary(repo, run.id) : null;
+    const summary = publishRan && run.finished ? runSummary(repo, run.id) : null;
     return {
       ...run,
       agentRan,
       codexStarted,
-      tokens: agentRan ? runTokens(summary) : null,
+      tokens: agentRan ? (run.finished ? runTokens(summary) : 0) : null,
       budgetNotified: summary?.budgetNotified === true,
       forced: summary?.force === true,
     };
@@ -539,9 +583,10 @@ function runSummary(repo, runId) {
 }
 
 /**
- * Open upstream PRs that fix each advisory, and the agent's own open pull request. A PR with the agent's marker fixes
- * the advisories it lists; any other PR fixes an advisory its title or description names, if it changes dependency
- * files. The pulls API is read directly because the search index can lag behind a newly opened PR.
+ * Open upstream PRs into the base branch that fix each advisory, and the agent's own open pull request. A PR with the
+ * agent's marker fixes the advisories it lists; any other PR fixes an advisory its title or description names, if it
+ * changes dependency files. A PR into another branch fixes nothing here: each branch has its own lockfile. The pulls API
+ * is read directly because the search index can lag behind a newly opened PR.
  */
 function openFixPullRequests(ids, { repo, baseBranch, gitEmail }) {
   const open = gh([
@@ -562,7 +607,7 @@ function openFixPullRequests(ids, { repo, baseBranch, gitEmail }) {
     return changesDependencies(files[pr.number]);
   };
   const names = (pr, id) => (pr.marker ? pr.marker.includes(id) : pr.text.toLowerCase().includes(id.toLowerCase()));
-  const byId = Object.fromEntries(ids.map((id) => [id, open.filter((pr) => names(pr, id) && fixes(pr)).map((pr) => pr.html_url)]));
+  const byId = Object.fromEntries(ids.map((id) => [id, open.filter((pr) => pr.base === baseBranch && names(pr, id) && fixes(pr)).map((pr) => pr.html_url)]));
   const own = agentPullRequest(open, { repo, baseBranch });
   if (!own) return { fixes: byId, agentPr: null };
   const commits = JSON.parse(gh(["api", `repos/${UPSTREAM}/pulls/${own.number}/commits?per_page=100`, "--jq", "[.[].commit | [.author.email, .committer.email]]"]));
@@ -575,21 +620,70 @@ function openFixPullRequests(ids, { repo, baseBranch, gitEmail }) {
   };
 }
 
-/** The Chat message for an outcome; one that needs someone to act starts by mentioning everyone in the space. */
-export function chatText({ status, advisories, url, detail }) {
+/**
+ * Unchecks every branch in the forward-port comment of a pull request into a release branch, and returns the note for
+ * Chat when it could not. Upstream's forward-port workflow posts that comment shortly after the pull request opens, so
+ * this waits for it. Only the comment that workflow posted counts, as in the workflow.
+ */
+async function uncheckForwardPortTargets(pr, { attempts, delay }) {
+  const wait = () => new Promise((resolve) => setTimeout(resolve, delay));
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let comment;
+    try {
+      comment = gh([
+        "api",
+        "--paginate",
+        `repos/${UPSTREAM}/issues/${pr}/comments?per_page=100`,
+        "--jq",
+        `.[] | select(.user.login == "${FORWARD_PORT_AUTHOR}" and ((.body // "") | contains("${FORWARD_PORT_MARKER}"))) | {id, body}`,
+      ])
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))[0];
+    } catch (error) {
+      // A failed read is tried again with the rest of the wait; the last one fails the step.
+      if (attempt === attempts) throw error;
+      console.log(`::warning::Reading the comments of #${pr} failed: ${error.message}`);
+      await wait();
+      continue;
+    }
+    if (comment) {
+      const body = uncheckForwardPort(comment.body);
+      if (body === comment.body) {
+        console.log(`The forward-port targets of #${pr} were already unchecked.`);
+      } else {
+        execFileSync("gh", ["api", "-X", "PATCH", `repos/${UPSTREAM}/issues/comments/${comment.id}`, "--input", "-"], {
+          input: JSON.stringify({ body }),
+          stdio: ["pipe", "ignore", "inherit"],
+        });
+        console.log(`Unchecked the forward-port targets of #${pr}.`);
+      }
+      return "";
+    }
+    if (attempt < attempts) await wait();
+  }
+  console.log(`::warning::#${pr} has no forward-port comment yet.`);
+  return `The pull request's Forward-port comment did not appear in time. When it does, ${FORWARD_PORT_STEP}`;
+}
+
+/**
+ * The Chat message for an outcome; one that needs someone to act starts by mentioning everyone in the space. It names
+ * the base branch of a fix; a message about every branch, such as the daily token budget, has none.
+ */
+export function chatText({ status, advisories, url, detail, baseBranch }) {
   const mention = MENTION_STATUSES.includes(status) ? `${MENTION_ALL} ` : "";
-  let text = `${mention}ThunderID security fix agent: ${advisories}\n${STATUS_TEXT[status] ?? status}`;
+  let text = `${mention}ThunderID security fix agent: ${advisories}${baseBranch ? ` on ${baseBranch}` : ""}\n${STATUS_TEXT[status] ?? status}`;
   if (url) text += `\n${url}`;
   if (detail) text += `\n\n${detail}`;
   return text;
 }
 
-async function notify({ status, advisories, url, detail }) {
+async function notify({ status, advisories, url, detail, baseBranch }) {
   const webhook = (process.env.GOOGLE_CHAT_SECURITY_WEBHOOK ?? "").trim();
   if (!/^https:\/\/chat\.googleapis\.com\/v1\/spaces\//.test(webhook)) {
     throw new Error("GOOGLE_CHAT_SECURITY_WEBHOOK secret is missing or not a Chat webhook");
   }
-  const text = chatText({ status, advisories, url, detail });
+  const text = chatText({ status, advisories, url, detail, baseBranch });
   const response = await fetch(webhook, {
     method: "POST",
     headers: { "Content-Type": "application/json; charset=UTF-8" },
@@ -610,12 +704,13 @@ async function main() {
     if (!audit) throw new Error("Audit report is missing or invalid");
     const reported = reportedAdvisories(audit);
     const summary = { requested, targets: [], missing: [], existing: [], cooldown: [], limited: false, overBudget: false, agentRuns: 0 };
+    const baseBranch = opts["base-branch"] || "main";
     // Read before the slow calls below, so an invalid repository variable fails the run at once.
     const dailyLimit = parseLimit(opts["daily-limit"], "SECURITY_FIX_DAILY_LIMIT", DEFAULT_DAILY_LIMIT);
     const tokenBudget = parseLimit(opts["token-budget"], "SECURITY_FIX_DAILY_TOKEN_BUDGET", DEFAULT_TOKEN_BUDGET);
     const { fixes: openFixes, agentPr } = openFixPullRequests(
       requested.filter((id) => reported.has(id)),
-      { repo: opts.repo, baseBranch: opts["base-branch"] || "main", gitEmail: opts["git-email"] },
+      { repo: opts.repo, baseBranch, gitEmail: opts["git-email"] },
     );
     const needed = [];
     for (const id of requested) {
@@ -637,6 +732,7 @@ async function main() {
         dailyLimit,
         tokenBudget,
         force: opts.force === "true",
+        baseBranch,
       });
       summary.targets = limits.allowed;
       summary.cooldown = limits.cooldown;
@@ -654,7 +750,6 @@ async function main() {
     // Two open fixes for different advisories each fail the audit for lack of the other, so a new fix goes into the
     // agent's open pull request. The agent fixes its advisories again too, from its change. Only a run of the base
     // branch itself does this: a run of an older commit must not rewrite the pull request onto that commit.
-    const baseBranch = opts["base-branch"] || "main";
     if (summary.targets.length && agentPr && opts.ref === baseBranch) {
       const carried = agentPr.advisories.filter((id) => reported.has(id) && !summary.targets.includes(id));
       summary.openPr = { ...agentPr, advisories: carried };
@@ -677,6 +772,8 @@ async function main() {
       .replaceAll("{{ADVISORIES}}", ids.join(", "))
       .replaceAll("{{CONTEXT_DIR}}", opts.context)
       .replaceAll("{{TOOLS_DIR}}", opts.tools)
+      .replaceAll("{{SKILLS_DIR}}", opts.skills)
+      .replaceAll("{{BASE_BRANCH}}", opts["base-branch"] || "main")
       .replaceAll("{{BASE_SHA}}", opts.sha)
       .replaceAll("{{OPEN_PR}}", openPrNote({ number: opts["open-pr"], advisories: opts["open-pr-advisories"], applied: opts["open-pr-applied"] }));
     writeFileSync(opts.out, text);
@@ -711,18 +808,21 @@ async function main() {
     const lint = readJson(opts.lint);
     const audit = readJson(opts["audit-check"]);
     const addsChange = { true: true, false: false }[opts["adds-change"]];
-    const decision = decide({ summary, agentOutcome: opts["agent-outcome"], result, guard, checks, patchSize, lint, audit, addsChange });
+    const baseBranch = opts["base-branch"] || "main";
+    const decision = decide({ summary, agentOutcome: opts["agent-outcome"], result, guard, checks, patchSize, lint, audit, addsChange, baseBranch });
     const ids = summary.targets.length ? summary.targets : summary.requested;
-    const title = cleanTitle(result?.title, ids);
+    const subject = cleanTitle(result?.title, ids).replace(BRANCH_PREFIX, "");
+    const title = branchTitle(subject, baseBranch);
     const stamp = new Date().toISOString().replace(/[-:]/g, "").slice(0, 13).replace("T", "-");
-    const branch = decision.update?.branch ?? `security-fix/${ids[0].toLowerCase()}-${stamp}`;
+    // The base branch is part of the name, so fixes of one advisory on two branches never share a branch.
+    const branch = decision.update?.branch ?? `security-fix/${baseBranch}/${ids[0].toLowerCase()}-${stamp}`;
     let compare = "";
     if (result && decision.action !== "none") {
       const body = renderBody({ result, guard, runUrl: opts["run-url"], audit, lint, targets: ids });
       writeFileSync(opts["body-out"], body);
-      compare = compareUrl({ repo: opts.repo, branch, baseBranch: opts["base-branch"] || "main", title, runUrl: opts["run-url"], targets: ids });
+      compare = compareUrl({ repo: opts.repo, branch, baseBranch, title, runUrl: opts["run-url"], targets: ids });
     }
-    writeFileSync(opts["commit-out"], `${title}\n\nFix the pnpm audit advisories ${ids.join(", ")}.\n`);
+    writeFileSync(opts["commit-out"], `${subject}\n\nFix the pnpm audit advisories ${ids.join(", ")}.\n`);
     let tokens = null;
     try {
       tokens = opts.tokens ? JSON.parse(opts.tokens) : null;
@@ -756,6 +856,8 @@ async function main() {
     output("compare_url", compare);
     output("advisories", ids.join(", "));
     output("detail", detail);
+    // A pull request into a release branch keeps its forward-port targets unchecked.
+    output("forward_port", String(isReleaseBranch(baseBranch)));
     return;
   }
 
@@ -794,6 +896,8 @@ async function main() {
       runId: Number(opts["run-id"]),
       dryRun: opts["dry-run"] === "true",
       force: opts.force === "true",
+      // The monitor counts fix attempts per branch.
+      baseBranch: opts["base-branch"] || "main",
       requested: decision.requested,
       targets: decision.targets,
       // Targets that came from the open pull request rather than this run's request; the monitor refunds their attempts.
@@ -814,11 +918,24 @@ async function main() {
   }
 
   if (command === "notify") {
-    await notify({ status: opts.status, advisories: opts.advisories, url: opts.url, detail: opts.detail });
+    await notify({ status: opts.status, advisories: opts.advisories, url: opts.url, detail: opts.detail, baseBranch: opts["base-branch"] });
     return;
   }
 
-  throw new Error("Usage: publish.mjs targets|prompt|usage|decide|budget|summary|audit-check|notify [--option value ...]");
+  if (command === "forward-port") {
+    let note;
+    try {
+      if (!/^\d+$/.test(opts.pr ?? "")) throw new Error(`Invalid pull request number "${opts.pr ?? ""}"`);
+      note = await uncheckForwardPortTargets(opts.pr, { attempts: Number(opts.attempts || 30), delay: Number(opts.delay ?? 10) * 1000 });
+    } catch (error) {
+      console.log(`::warning::Could not uncheck the forward-port targets of #${opts.pr}: ${error.message}`);
+      note = `Unchecking the pull request's forward-port targets failed, so ${FORWARD_PORT_STEP}`;
+    }
+    output("note", note);
+    return;
+  }
+
+  throw new Error("Usage: publish.mjs targets|prompt|usage|decide|budget|summary|audit-check|notify|forward-port [--option value ...]");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

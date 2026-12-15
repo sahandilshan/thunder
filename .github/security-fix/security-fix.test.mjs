@@ -15,12 +15,14 @@ import {
   auditCheck,
   budgetFreesAt,
   budgetMessage,
+  branchTitle,
   chatText,
   changesDependencies,
   cleanTitle,
   decide,
   detailLines,
   compareUrl,
+  isReleaseBranch,
   jobFacts,
   lockedPullRequest,
   markerAdvisories,
@@ -32,7 +34,9 @@ import {
   reportedAdvisories,
   runTokens,
   titleAdvisories,
+  titleBranch,
   tokenUsage,
+  uncheckForwardPort,
 } from "./publish.mjs";
 
 const pkg = (deps, extra = {}) => JSON.stringify({ name: "x", ...extra, dependencies: deps }, null, 2);
@@ -666,9 +670,15 @@ if (args[0] === "run" && args[1] === "download") {
   process.exit(0);
 }
 const path = args.find((arg) => arg.startsWith("repos/"));
+// An edit is recorded with its body for the test to read.
+if (args.includes("PATCH")) {
+  fs.appendFileSync(${JSON.stringify(join(dir, "patches.jsonl"))}, JSON.stringify({ path, body: JSON.parse(fs.readFileSync(0, "utf8")) }) + "\\n");
+  process.exit(0);
+}
 const jobs = path.match(/actions\\/runs\\/(\\d+)\\/jobs/);
 const pull = path.match(/pulls\\/(\\d+)\\/(files|commits)/);
-const body = path.includes("/pulls?") ? data.pulls ?? [] : pull ? data[pull[2]][pull[1]] : jobs ? data.jobs[jobs[1]] : path.includes("/workflows/") ? data.runs : null;
+const comments = path.match(/issues\\/(\\d+)\\/comments/);
+const body = path.includes("/pulls?") ? data.pulls ?? [] : pull ? data[pull[2]][pull[1]] : comments ? data.comments?.[comments[1]] ?? [] : jobs ? data.jobs[jobs[1]] : path.includes("/workflows/") ? data.runs : null;
 const jq = args[args.indexOf("--jq") + 1];
 process.stdout.write(execFileSync("jq", ["-cr", jq], { input: JSON.stringify(body), encoding: "utf8" }));
 `,
@@ -681,7 +691,8 @@ process.stdout.write(execFileSync("jq", ["-cr", jq], { input: JSON.stringify(bod
     const log = cli(args, env);
     return { log, out: outputs(githubOutput) };
   };
-  return { dir, setData, run };
+  const patches = () => (existsSync(join(dir, "patches.jsonl")) ? readFileSync(join(dir, "patches.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line)) : []);
+  return { dir, setData, run, patches };
 }
 
 /** A jobs API listing. codex is the "Run Codex" conclusion; null means the agent job has no steps. */
@@ -726,15 +737,15 @@ test("the targets command reads earlier runs, their jobs and their summaries thr
   const data = {
     runs: {
       workflow_runs: [
-        { id: 99, created_at: ago(0.01), run_started_at: ago(0.01), display_title: `Security fix: ${HB1}`, html_url: "https://run/99" },
-        { id: 1, created_at: ago(2), display_title: `Security fix: ${NEW}`, html_url: "https://run/1" },
-        { id: 2, created_at: ago(3), display_title: `Security fix: ${VITE}`, html_url: "https://run/2" },
-        { id: 3, created_at: ago(4), display_title: `Security fix: ${HB2}`, html_url: "https://run/3" },
-        { id: 4, created_at: ago(1), display_title: `Security fix: ${HB2}`, html_url: "https://run/4" },
+        { id: 99, created_at: ago(0.01), run_started_at: ago(0.01), display_title: `Security fix: ${HB1}`, html_url: "https://run/99", status: "in_progress" },
+        { id: 1, created_at: ago(2), display_title: `Security fix: ${NEW}`, html_url: "https://run/1", status: "completed" },
+        { id: 2, created_at: ago(3), display_title: `Security fix: ${VITE}`, html_url: "https://run/2", status: "completed" },
+        { id: 3, created_at: ago(4), display_title: `Security fix: ${HB2}`, html_url: "https://run/3", status: "completed" },
+        { id: 4, created_at: ago(1), display_title: `Security fix: ${HB2}`, html_url: "https://run/4", status: "completed" },
         // Created 30 hours ago and re-run by hand 1.5 hours ago.
-        { id: 5, created_at: ago(30), run_started_at: ago(1.5), display_title: `Security fix: ${VITE}`, html_url: "https://run/5" },
-        { id: 6, created_at: ago(6), display_title: `Security fix: ${VITE}`, html_url: "https://run/6" },
-        { id: 7, created_at: ago(30), run_started_at: ago(30), display_title: `Security fix: ${VITE}`, html_url: "https://run/7" },
+        { id: 5, created_at: ago(30), run_started_at: ago(1.5), display_title: `Security fix: ${VITE}`, html_url: "https://run/5", status: "completed" },
+        { id: 6, created_at: ago(6), display_title: `Security fix: ${VITE}`, html_url: "https://run/6", status: "completed" },
+        { id: 7, created_at: ago(30), run_started_at: ago(30), display_title: `Security fix: ${VITE}`, html_url: "https://run/7", status: "completed" },
       ],
     },
     jobs: {
@@ -773,6 +784,16 @@ test("the targets command reads earlier runs, their jobs and their summaries thr
   const forced = JSON.parse(targets("400000").out.summary);
   assert.equal(forced.notifyBudget, false, "run 1 was forced, so run 4's message still covers this stretch");
   assert.throws(() => targets("lots"), /SECURITY_FIX_DAILY_TOKEN_BUDGET must be a positive whole number/);
+  // A run for another branch whose agent is still working has no summary yet: it counts as a run, its tokens later.
+  gh.setData({
+    runs: { workflow_runs: [data.runs.workflow_runs[0], { id: 8, created_at: ago(0.1), display_title: `Security fix: ${NEW} on 1.0.x`, html_url: "https://run/8", status: "in_progress" }] },
+    jobs: { 8: jobsOf("in_progress", "in_progress", "") },
+    summaries: { 8: { tokens: { total: 900_000, uncached: 900_000, cachedInput: 0 } } },
+  });
+  const running = targets("1");
+  const sibling = JSON.parse(running.out.summary);
+  assert.deepEqual([sibling.agentRuns, sibling.tokensUsed, sibling.overBudget, sibling.targets], [1, 0, false, [HB1]]);
+  assert.doesNotMatch(running.log, /summary of run 8\./, "its summary is not read before it finishes");
 });
 
 test("the prompt says which open pull request the working tree starts from", () => {
@@ -1033,4 +1054,185 @@ test("the prompt tells the agent how to recognize an advisory published while it
   const prompt = readFileSync(join(here, "prompt.md"), "utf8");
   assert.match(prompt, /it was either added by your change or published since/);
   assert.match(prompt, /git archive \{\{BASE_SHA\}\} \| tar -x -C \{\{CONTEXT_DIR\}\}\/unchanged/);
+});
+
+test("the cooldown holds back an advisory only on the branch the agent worked on; the daily limit counts every branch", () => {
+  assert.equal(titleBranch(`Security fix: ${HB1} on 1.0.x (dry run)`), "1.0.x");
+  assert.equal(titleBranch(`Security fix: ${HB1},${HB2} on main`), "main");
+  assert.equal(titleBranch(`Security fix: ${HB1} (dry run)`), "main", "titles from before the branch was in them were main's");
+  const runs = [run(1, 3, `Security fix: ${HB1} on 1.0.x`), run(2, 2, `Security fix: ${HB2}`), run(3, 1, `Security fix: ${VITE} on main`)];
+  const release = limits([HB1, HB2, VITE], runs, { baseBranch: "1.0.x" });
+  assert.deepEqual([release.allowed, release.cooldown], [[HB2, VITE], [{ id: HB1, url: "https://run/1" }]]);
+  const main = limits([HB1, HB2, VITE], runs);
+  assert.deepEqual([main.allowed, main.cooldown.map((entry) => entry.id), main.agentRuns], [[HB1], [HB2, VITE], 3]);
+  assert.equal(limits([HB1], runs, { baseBranch: "1.0.x", dailyLimit: 3 }).limited, true);
+});
+
+test("only pull requests into the base branch count as its existing fixes or as the agent's open pull request", () => {
+  const D = "GHSA-dddd-dddd-dddd";
+  const agentPr = {
+    number: 6034,
+    html_url: "https://github.com/thunder-id/thunderid/pull/6034",
+    title: "Raise ws",
+    body: `<!-- security-fix-agent: ${HB1} -->\n`,
+    user: { login: "sahandilshan" },
+    head: { ref: "security-fix/main/ghsa-8r5x-fm3f-whwj-20261215-0900", sha: "466cbf1fa76a08afd764cf12446400be189dfc1a", repo: { full_name: "sahandilshan/thunder" } },
+    base: { ref: "main" },
+  };
+  const releasePr = { number: 7000, html_url: "https://github.com/thunder-id/thunderid/pull/7000", title: `[1.0.x] Fix ${D}`, body: "", user: { login: "someone" }, head: { ref: "fix-d", sha: "1", repo: { full_name: "someone/thunderid" } }, base: { ref: "1.0.x" } };
+  const gh = fakeGh({
+    runs: { workflow_runs: [{ id: 99, created_at: new Date().toISOString(), display_title: `Security fix: ${HB1},${D}`, html_url: "https://run/99" }] },
+    jobs: {},
+    summaries: {},
+    pulls: [agentPr, releasePr],
+    files: { 6034: [{ filename: "pnpm-lock.yaml" }], 7000: [{ filename: "pnpm-lock.yaml" }] },
+    commits: { 6034: [{ commit: { author: { email: "agent@example.com" }, committer: { email: "agent@example.com" } } }] },
+  });
+  writeFileSync(join(gh.dir, "audit.json"), JSON.stringify({ advisories: { 1: { severity: "high", github_advisory_id: HB1 }, 2: { severity: "high", github_advisory_id: D } } }));
+  const targets = (branch) =>
+    JSON.parse(
+      gh.run(["targets", "--audit", join(gh.dir, "audit.json"), "--advisories", `${HB1},${D}`, "--repo", "sahandilshan/thunder", "--run-id", "99",
+        "--dry-run", "false", "--force", "false", "--daily-limit", "", "--token-budget", "", "--ref", branch, "--base-branch", branch, "--git-email", "agent@example.com"]).out.summary,
+    );
+  const main = targets("main");
+  assert.deepEqual([main.existing, main.targets, main.openPr?.number], [[{ id: HB1, urls: [agentPr.html_url] }], [HB1, D], 6034], "#7000 fixes D on 1.0.x only");
+  const release = targets("1.0.x");
+  assert.deepEqual([release.existing, release.targets, release.openPr], [[{ id: D, urls: [releasePr.html_url] }], [HB1], undefined], "#6034 is main's");
+});
+
+test("on a release branch, a branch for review says to clear the forward-port targets of the pull request opened from it", () => {
+  const auto = { verdict: "auto", changes: ["raise"], reasons: [] };
+  const review = { verdict: "review", changes: [], reasons: ["new override"] };
+  const step = "uncheck every branch in its Forward-port comment, because the agent fixes each branch separately.";
+  assert.equal(decide({ summary, agentOutcome: "success", result: fixed, guard: auto, checks: passing, patchSize: 10, baseBranch: "1.2.x" }).action, "pr");
+  const fresh = decide({ summary, agentOutcome: "success", result: fixed, guard: review, checks: passing, patchSize: 10, baseBranch: "1.2.x" });
+  assert.equal(fresh.reasons[0], `Review the branch. If it adds an override, create the tracking issue the fix-npm-vulnerability skill asks for and add it as a \`# Tracking:\` line. Then open the pull request from the link. After opening it, ${step}`);
+  assert.doesNotMatch(decide({ summary, agentOutcome: "success", result: fixed, guard: review, checks: passing, patchSize: 10 }).reasons[0], /Forward-port/, "main has no forward-port comment");
+  const openPr = { number: 6034, url: "https://pr/6034", branch: "security-fix/1.2.x/x", sha: "466cbf1", advisories: [HB2], locked: true };
+  const locked = decide({ summary: { ...summary, targets: [HB2, HB1], openPr }, agentOutcome: "success", result: fixed, guard: auto, checks: passing, patchSize: 10, baseBranch: "1.2.x" });
+  assert.equal(locked.reasons[2], `If you open a new pull request from it, ${step}`);
+  assert.ok(isReleaseBranch("1.10.x") && !isReleaseBranch("main") && !isReleaseBranch("1.0.x-rc"));
+});
+
+test("a fix of a release branch is titled, named and recorded for that branch", () => {
+  const dir = mkdtempSync(join(tmpdir(), "decide-release-"));
+  const githubOutput = join(dir, "output");
+  writeFileSync(githubOutput, "");
+  writeFileSync(join(dir, "result.json"), JSON.stringify({ ...fixed, title: "Raise ws to 8.23.0" }));
+  writeFileSync(join(dir, "patch"), "diff");
+  writeFileSync(join(dir, "guard.json"), JSON.stringify({ verdict: "auto", changes: ["raise"], reasons: [] }));
+  writeFileSync(join(dir, "checks.json"), JSON.stringify(passing));
+  const decideFor = (branch) => {
+    writeFileSync(githubOutput, "");
+    cli(
+      ["decide", "--summary", JSON.stringify(summary), "--agent-outcome", "success", "--run-url", "https://run/2", "--repo", "sahandilshan/thunder", "--base-branch", branch,
+        "--tokens", "", "--seconds", "", "--result", join(dir, "result.json"), "--patch", join(dir, "patch"), "--guard", join(dir, "guard.json"), "--checks", join(dir, "checks.json"),
+        "--decision-out", join(dir, "decision.json"), "--body-out", join(dir, "body.md"), "--commit-out", join(dir, "commit.txt")],
+      { GITHUB_OUTPUT: githubOutput },
+    );
+    return outputs(githubOutput);
+  };
+  const release = decideFor("1.0.x");
+  assert.deepEqual([release.action, release.title, release.forward_port], ["pr", "[1.0.x] Raise ws to 8.23.0", "true"]);
+  assert.match(release.branch, /^security-fix\/1\.0\.x\/ghsa-8r5x-fm3f-whwj-\d{8}-\d{4}$/);
+  assert.match(readFileSync(join(dir, "commit.txt"), "utf8"), /^Raise ws to 8\.23\.0\n/, "upstream's commits on release branches have no prefix");
+  assert.match(new URL(release.compare_url).pathname, /^\/thunder-id\/thunderid\/compare\/1\.0\.x\.\.\.sahandilshan:security-fix\/1\.0\.x\//);
+  const main = decideFor("main");
+  assert.deepEqual([main.title, main.forward_port], ["Raise ws to 8.23.0", "false"]);
+  assert.match(main.branch, /^security-fix\/main\/ghsa-8r5x-fm3f-whwj-/);
+  assert.equal(branchTitle("[1.0.x] Raise ws", "1.0.x"), "[1.0.x] Raise ws", "a prefix the agent wrote is not doubled");
+  cli(["summary", "--decision", join(dir, "decision.json"), "--run-id", "42", "--base-branch", "1.0.x", "--out", join(dir, "summary.json")]);
+  assert.equal(JSON.parse(readFileSync(join(dir, "summary.json"), "utf8")).baseBranch, "1.0.x", "the monitor counts attempts per branch");
+  cli(["summary", "--decision", join(dir, "decision.json"), "--run-id", "42", "--out", join(dir, "summary.json")]);
+  assert.equal(JSON.parse(readFileSync(join(dir, "summary.json"), "utf8")).baseBranch, "main");
+});
+
+test("the prompt names the base branch and the skills copied from main", () => {
+  const dir = mkdtempSync(join(tmpdir(), "prompt-branch-"));
+  writeFileSync(join(dir, "prompt.md"), "{{BASE_BRANCH}} {{SKILLS_DIR}}/fix-npm-vulnerability/SKILL.md");
+  cli(["prompt", "--template", join(dir, "prompt.md"), "--out", join(dir, "out.md"), "--advisories", HB1, "--context", "/c", "--tools", "/t", "--skills", "/s", "--sha", "a".repeat(40), "--base-branch", "1.1.x"]);
+  assert.equal(readFileSync(join(dir, "out.md"), "utf8"), "1.1.x /s/fix-npm-vulnerability/SKILL.md");
+  const prompt = readFileSync(join(here, "prompt.md"), "utf8");
+  assert.match(prompt, /branch `\{\{BASE_BRANCH\}\}` at commit \{\{BASE_SHA\}\}/);
+  assert.match(prompt, /Follow the skill in `\{\{SKILLS_DIR\}\}\/fix-npm-vulnerability\/SKILL\.md`/);
+  assert.match(prompt, /`\{\{SKILLS_DIR\}\}\/prune-npm-overrides\/SKILL\.md` Step 5/);
+  assert.doesNotMatch(prompt, /`\.agent\/skills\//, "release branches have no skills of their own");
+});
+
+test("Chat names the branch a fix is for", () => {
+  assert.equal(chatText({ status: "pr_open", advisories: HB1, baseBranch: "1.0.x" }), `<users/all> ThunderID security fix agent: ${HB1} on 1.0.x\nOpened a pull request. Review it before it is merged.`);
+  assert.match(chatText({ status: "token_budget_reached", advisories: "daily token budget" }), /^ThunderID security fix agent: daily token budget\n/, "the budget covers every branch");
+});
+
+test("the forward-port targets of the agent's pull request into a release branch are unchecked", () => {
+  const body = ["<!-- thunderid-forward-port-targets -->", "### 🚚 Forward-port", "", "Once this PR is merged, it will be forward-ported to the checked branches.", "", "- [x] `1.1.x`", "- [X] `1.2.x`", "* [x] `main`"].join("\n");
+  const cleared = uncheckForwardPort(body);
+  assert.deepEqual(cleared.split("\n").slice(-3), ["- [ ] `1.1.x`", "- [ ] `1.2.x`", "* [ ] `main`"]);
+  // The pattern upstream's forward-port workflow reads checked targets with.
+  assert.ok(cleared.split("\n").every((line) => !/^\s*[-*]\s+\[[xX]\]\s+`([^`]+)`/.test(line)));
+  const someone = { id: 1, user: { login: "someone" }, body };
+  const bot = { id: 55, user: { login: "github-actions[bot]" }, body };
+  const gh = fakeGh({ comments: { 7: [someone, bot] } });
+  const first = gh.run(["forward-port", "--pr", "7", "--attempts", "1", "--delay", "0"]);
+  assert.equal(first.out.note, "");
+  assert.deepEqual(gh.patches(), [{ path: "repos/thunder-id/thunderid/issues/comments/55", body: { body: cleared } }], "only the workflow's own comment counts");
+  gh.setData({ comments: { 7: [{ ...bot, body: cleared }] } });
+  gh.run(["forward-port", "--pr", "7", "--attempts", "1", "--delay", "0"]);
+  assert.equal(gh.patches().length, 1, "an unchecked comment is left alone");
+  gh.setData({ comments: { 8: [someone] } });
+  const missing = gh.run(["forward-port", "--pr", "8", "--attempts", "2", "--delay", "0"]);
+  assert.equal(missing.out.note, "The pull request's Forward-port comment did not appear in time. When it does, uncheck every branch in its Forward-port comment, because the agent fixes each branch separately.");
+  assert.match(missing.log, /::warning::#8 has no forward-port comment yet\./);
+});
+
+test("forward-port failures still leave a note for Chat", () => {
+  const step = "uncheck every branch in its Forward-port comment, because the agent fixes each branch separately.";
+  // jq fails on a listing that is not an array, as gh fails on a server error.
+  const gh = fakeGh({ comments: { 9: "unavailable" } });
+  const broken = gh.run(["forward-port", "--pr", "9", "--attempts", "3", "--delay", "0"]);
+  assert.equal(broken.out.note, `Unchecking the pull request's forward-port targets failed, so ${step}`);
+  assert.equal(broken.log.match(/::warning::Reading the comments of #9 failed/g)?.length, 2, "the first two failures are tried again");
+  assert.match(broken.log, /::warning::Could not uncheck the forward-port targets of #9:/);
+  const invalid = gh.run(["forward-port", "--pr", "x", "--attempts", "1", "--delay", "0"]);
+  assert.equal(invalid.out.note, `Unchecking the pull request's forward-port targets failed, so ${step}`);
+  assert.match(invalid.log, /Invalid pull request number "x"/);
+});
+
+test("the workflow fixes the base branch it is given, with one concurrency group per branch", () => {
+  const workflow = workflowYaml();
+  assert.match(workflow["run-name"], /^Security fix: \$\{\{ inputs\.advisories \}\} on \$\{\{ inputs\.base_branch \}\}\$\{\{ inputs\.dry_run && ' \(dry run\)' \|\| '' \}\}$/, "the cooldown reads the branch from the title");
+  assert.deepEqual(workflow.concurrency, { group: "security-fix-agent-${{ inputs.base_branch }}", "cancel-in-progress": false });
+  const step = (job, name) => workflow.jobs[job].steps.find((s) => s.name === name);
+  const prompt = step("agent", "Prepare the Codex configuration and prompt").run;
+  assert.match(prompt, /^set -o pipefail\n[\s\S]*\| tar -x/m, "a skill missing on main fails the job");
+  assert.match(prompt, /git -C repo fetch --no-tags --quiet origin "\+refs\/heads\/main:refs\/security-fix\/main"/);
+  assert.match(prompt, /git -C repo archive refs\/security-fix\/main \.agent\/skills\/fix-npm-vulnerability \.agent\/skills\/prune-npm-overrides \\\n\s+\| tar -x --strip-components=2 -C \/tmp\/security-fix\/skills/);
+  assert.match(prompt, /--skills \/tmp\/security-fix\/skills/);
+  assert.match(prompt, /--base-branch "\$BASE_BRANCH"/);
+  const steps = workflow.jobs.publish.steps.map((s) => s.name);
+  const forward = step("publish", "Uncheck the forward-port targets");
+  assert.ok(steps.indexOf("Open or update the pull request on upstream") < steps.indexOf("Uncheck the forward-port targets"));
+  assert.ok(steps.indexOf("Uncheck the forward-port targets") < steps.indexOf("Notify Google Chat"));
+  assert.equal(forward.if, "steps.pr.outcome == 'success' && steps.decide.outputs.forward_port == 'true'");
+  assert.equal(forward["continue-on-error"], true);
+  assert.equal(forward.env.GH_TOKEN, "${{ secrets.UPSTREAM_PR_TOKEN }}");
+  const notify = step("publish", "Notify Google Chat");
+  assert.equal(notify.env.FORWARD_PORT, "${{ steps.forward_port.outputs.note }}");
+  assert.match(notify.run, /--base-branch "\$BASE_BRANCH"/);
+  assert.match(step("publish", "Save the run summary").run, /--base-branch "\$BASE_BRANCH"/);
+  assert.match(workflow.jobs["notify-failure"].steps.at(-1).run, /--base-branch "\$BASE_BRANCH"/);
+  assert.doesNotMatch(step("publish", "Tell Google Chat the daily token budget is used up").run, /--base-branch/, "the budget covers every branch");
+});
+
+test("the Chat step puts the forward-port note before the detail", () => {
+  const script = workflowYaml().jobs.publish.steps.find((s) => s.name === "Notify Google Chat").run;
+  const dir = mkdtempSync(join(tmpdir(), "notify-step-"));
+  // node stands in for publish.mjs and prints the detail it was given.
+  writeFileSync(join(dir, "node"), '#!/bin/sh\nwhile [ "$1" != "--detail" ]; do shift; done\nprintf "%s" "$2"\n');
+  chmodSync(join(dir, "node"), 0o755);
+  const detail = (env) =>
+    execFileSync("bash", ["-e", "-c", script.replace(/^\s*echo "notified=true".*$/m, "")], { encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, ...env } });
+  assert.equal(detail({ DETAIL: "reason", FORWARD_PORT: "note" }), "note\nreason");
+  assert.equal(detail({ DETAIL: "", FORWARD_PORT: "note" }), "note");
+  assert.equal(detail({ DETAIL: "reason", FORWARD_PORT: "" }), "reason");
 });

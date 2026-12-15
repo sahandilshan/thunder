@@ -1,4 +1,4 @@
-You are fixing npm security advisories in the ThunderID monorepo checked out in the current directory: upstream `thunder-id/thunderid` at commit {{BASE_SHA}}. You run unattended in CI. Nobody can answer questions, so never ask; decide, then report.
+You are fixing npm security advisories in the ThunderID monorepo checked out in the current directory: upstream `thunder-id/thunderid` branch `{{BASE_BRANCH}}` at commit {{BASE_SHA}}. You run unattended in CI. Nobody can answer questions, so never ask; decide, then report.
 
 Advisories to fix: {{ADVISORIES}}
 
@@ -6,7 +6,7 @@ Advisories to fix: {{ADVISORIES}}
 
 The audit output for this commit is in `{{CONTEXT_DIR}}/audit.json`. It is `pnpm audit --json --ignore-registry-errors --audit-level=high` from pnpm 11: `advisories` is keyed by numeric ID, and each entry has `github_advisory_id`, `module_name`, `vulnerable_versions`, `patched_versions`, `severity` and `findings[].paths`.
 
-Follow `.agent/skills/fix-npm-vulnerability/SKILL.md` and `AGENTS.md`, with these rules for unattended use. Where the skill says to ask the user, apply the rules below instead.
+Follow the skill in `{{SKILLS_DIR}}/fix-npm-vulnerability/SKILL.md`, and `AGENTS.md` when the checkout has one, with these rules for unattended use. The skills in `{{SKILLS_DIR}}` come from upstream main, because release branches such as `1.2.x` do not have them. Where the skill says to ask the user, apply the rules below instead.
 
 ## Rules
 
@@ -28,7 +28,7 @@ Follow `.agent/skills/fix-npm-vulnerability/SKILL.md` and `AGENTS.md`, with thes
 
 ## Override conventions
 
-Upstream review enforces these on every override a change touches, including one you only raise. Follow `.agent/skills/prune-npm-overrides/SKILL.md` Step 5:
+Upstream review enforces these on every override a change touches, including one you only raise. Follow `{{SKILLS_DIR}}/prune-npm-overrides/SKILL.md` Step 5:
 
 - Use the narrowest form. Write `<package>@<affected range>: '>=<patched>'`, for example `follow-redirects@<1.16.1: '>=1.16.1'`, or `<parent>><package>` when one dependency path is affected. Never leave a bare `<package>: <version>`, which pins every consumer.
 - Give it a complete justification: the advisory IDs with a one-line description, how the package enters the tree (the dependency path with versions from `pnpm why`), what blocks the real fix, `Added YYYY-MM-DD` and a `Remove once ...` condition. For an existing entry, find its original date with `git log -S '<package>' --format=%as -- pnpm-workspace.yaml` and add the date of this change, for example `Added 2026-05-14, narrowed and raised 2026-10-21.`
