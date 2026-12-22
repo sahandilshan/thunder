@@ -273,6 +273,24 @@ overrides:
   # Added 2026-10-24. Remove once @codecov/bundler-plugin-core requires zod >=4.6.6.
   # Tracking: https://github.com/thunder-id/thunderid/issues/6036
   '@codecov/bundler-plugin-core>zod': '>=4.6.6 <5'
+  # JUSTIFICATION: Fixes GHSA-67qx-9g9r-35qr, nested feed items multiply media objects in
+  # domutils getFeed(), causing memory exhaustion. Previously resolved through @docusaurus/core@3.9.2 >
+  # html-webpack-plugin@5.6.7 > pretty-error@4.0.0 > renderkid@3.0.0 > css-select@4.3.0
+  # and htmlparser2@6.1.0 > domutils@2.8.0. Also through @docusaurus/plugin-content-blog@3.9.2 >
+  # cheerio@1.0.0-rc.12 > domutils@3.2.2, and svgo@3.3.5 > css-select@5.2.2 > domutils@3.2.2
+  # in docs and icon tooling. Docusaurus 3.10.2 still pins Cheerio's release candidate; Cheerio,
+  # renderkid and SVGO still require domutils 2.x/3.x, which have no patched release.
+  # Added 2026-12-22. Remove once these consumers require domutils >=4.1.0.
+  domutils@>=2.8.0 <=4.0.2: '>=4.1.0 <5'
+  # JUSTIFICATION: Fixes GHSA-wp8c-jm64-5g84, incorrect low-surrogate pairing in parse5
+  # causes denial of service. Previously resolved through @docusaurus/mdx-loader@3.9.2 > rehype-raw@7.0.0 >
+  # hast-util-raw@9.1.0 > parse5@7.3.0, and @docusaurus/plugin-content-blog@3.9.2 >
+  # cheerio@1.0.0-rc.12 > parse5-htmlparser2-tree-adapter@7.1.0 > parse5@7.3.0.
+  # Frontend tests previously resolved jsdom@27.0.1 > parse5@8.0.1. jsdom accepts the patched 8.x release,
+  # but Docusaurus 3.10.2 still pins Cheerio's release candidate and even the latest Cheerio
+  # requires parse5 7.x, which has no patched release. Limit the target to the patched 8.x line.
+  # Added 2026-12-22. Remove once Cheerio and the docs HTML utilities require parse5 >=8.1.1.
+  parse5@>=7.0.0 <8.1.1: '>=8.1.1 <9'
 
 packageExtensions:
   '@hookform/resolvers':
