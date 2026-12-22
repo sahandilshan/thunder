@@ -341,6 +341,16 @@ overrides:
   # Added 2026-10-24. Remove once @codecov/bundler-plugin-core requires zod >=4.6.6.
   # Tracking: https://github.com/thunder-id/thunderid/issues/6036
   '@codecov/bundler-plugin-core>zod': '>=4.6.6 <5'
+  # JUSTIFICATION: Fixes GHSA-67qx-9g9r-35qr, memory exhaustion from nested feed items multiplying
+  # media objects in domutils getFeed(). Transitive via Console, Console CP and configure-flows ->
+  # html-react-parser@5.2.10 -> html-dom-parser@5.1.2 -> htmlparser2@10.0.0; via docs ->
+  # @docusaurus/core@3.9.2 -> html-webpack-plugin@5.6.7 -> pretty-error@4.0.0 -> renderkid@3.0.0 ->
+  # htmlparser2@6.1.0 and css-select@4.3.0; via docs -> @docusaurus/plugin-content-blog@3.9.2 ->
+  # cheerio@1.0.0-rc.12; and via docs -> svgo@3.3.5 -> css-select@5.2.2. These consumers require
+  # domutils 2.x or 3.x, and their latest compatible releases still exclude 4.x. No patched 2.x or
+  # 3.x release exists. Added 2026-12-22. Remove once html-react-parser, Docusaurus and SVGO ship
+  # dependency chains that require domutils >=4.1.0.
+  domutils@>=2.8.0 <=4.0.2: '>=4.1.0'
 
 packageExtensions:
   '@hookform/resolvers':
