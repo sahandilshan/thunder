@@ -3,12 +3,12 @@
  *
  * Port of .github/security-monitor/monitor.mjs (branch codex/upstream-security-monitor).
  * Every 30 minutes it:
- *   1. Audits upstream main and every release branch (named like 1.2.x) the way `pnpm audit --audit-level=high`
+ *   1. Audits upstream main, and one release branch (named like 1.2.x) in turn, the way `pnpm audit --audit-level=high`
  *      does in pnpm 11: every package in the branch's pnpm-lock.yaml is sent to npm's bulk advisory endpoint and
- *      the branch's configured GHSA ignores are applied.
+ *      the branch's configured GHSA ignores are applied. With three release branches, each is audited every 90 minutes.
  *   2. Inspects failed PR Builder runs from the last seven days for failed `pnpm audit` steps.
  *   3. Posts new findings to Google Chat and keeps deduplication state in this spreadsheet.
- *   4. Optionally starts the security fix agent workflow in the fork for new findings on each branch, at most
+ *   4. Optionally starts the security fix agent workflow in the fork for new findings, one run at a time, at most
  *      FIX_MAX_ATTEMPTS times per advisory and branch, and records every finished fix run in the "Fix runs" tab.
  *
  * Script properties (Project Settings > Script Properties):
@@ -39,6 +39,8 @@ const FIX_REPO = 'sahandilshan/thunder';
 const FIX_WORKFLOW = 'security-fix-agent.yml';
 const FIX_MODES = ['off', 'dry-run', 'live'];
 const FIX_RETRY_MS = DAY;
+// A fix run unfinished this long is stuck: its jobs' time limits add up to 50 minutes, the rest is time in the queue.
+const FIX_STUCK_MS = 2 * 60 * 60 * 1000;
 // Automatic fix agent starts per advisory and branch while the branch keeps reporting it, a day apart.
 const FIX_MAX_ATTEMPTS = 3;
 const FIX_RUNS_SHEET = 'Fix runs';
@@ -46,7 +48,8 @@ const FIX_RUNS_SHEET = 'Fix runs';
 // identifies a run already in the tab. Branch was added later, so it comes last.
 const FIX_RUNS_COLUMNS = ['Started (UTC)', 'Mode', 'Advisories', 'Outcome', 'PR or branch', 'Tokens', 'Cached input tokens', 'Output tokens', 'Agent minutes', 'Run', 'Branch'];
 const MAIN = 'main';
-// Upstream release branches, named as upstream's forward-port workflow names them. Each one is audited like main.
+// Upstream release branches, named as upstream's forward-port workflow names them. Each is audited like main, one per
+// monitor run in turn.
 const RELEASE_BRANCH = /^\d+\.\d+\.x$/;
 const FIX_SUMMARY_ARTIFACT = 'security-fix-summary';
 // Run outcomes the workflow uses to stop repeated runs; reported here at most once a day. Token-budget skips are not
@@ -150,8 +153,9 @@ function execute_({ dryRun }) {
     // A dry run saves no state, so recording there would add the same rows again on the next run.
     const fixRuns = dryRun ? null : recordFixRuns_(report, previous, fixToken, fix.fixes, started);
     if (!dryRun) {
-      // Saved before any Chat delivery: a failed send must not restart the agent or repeat Fix runs rows.
-      const fixState = { version: 1, fixes: fix.fixes };
+      // Saved before any Chat delivery: a failed send must not restart the agent, repeat Fix runs rows or keep the
+      // release branches waiting for their turn. A failed alert is planned again at that branch's next audit.
+      const fixState = { version: 1, fixes: fix.fixes, lastReleaseScan: report.release || null };
       if (fixRuns && fixRuns.recorded) fixState.fixRunsRecorded = fixRuns.recorded;
       saveState_(Object.assign({}, previous, fixState));
     }
@@ -187,10 +191,11 @@ function execute_({ dryRun }) {
 }
 
 /**
- * Starts the security fix agent workflow in the fork, once per branch, for the advisories each branch reports. Each
- * advisory gets at most FIX_MAX_ATTEMPTS automatic starts per branch, a day apart, and one message once they are used
- * up. The workflow also skips advisories that have an open upstream PR into the branch or that it worked on there in
- * the last 20 hours. fixes holds the attempts by branch, then advisory.
+ * Starts the security fix agent workflow in the fork for the advisories a branch reports: one run, main first, and
+ * none while another run of the workflow is going. Each advisory gets at most FIX_MAX_ATTEMPTS automatic starts per
+ * branch, a day apart, and one message once they are used up. The workflow also skips advisories that have an open
+ * upstream PR into the branch or that it worked on there in the last 20 hours. fixes holds the attempts by branch,
+ * then advisory.
  */
 function startFixes_(report, previous, { mode, token, preview }) {
   const fixes = {};
@@ -217,7 +222,11 @@ function startFixes_(report, previous, { mode, token, preview }) {
     // Forget advisories the branch no longer reports, so a regression starts the agent again.
     for (const id of Object.keys(fixes[branch])) if (current[branch].indexOf(id) < 0) delete fixes[branch][id];
   }
-  if (!scanned.length) return { fixes, messages, summary: 'skipped, every branch scan failed' };
+  // report.fixUntried: no start was tried, so the fix agent's errors from earlier runs still stand.
+  if (!scanned.length) {
+    report.fixUntried = true;
+    return { fixes, messages, summary: 'skipped, every branch scan failed' };
+  }
   if (FIX_MODES.indexOf(mode) < 0) {
     report.errors.push(`Fix agent: FIX_MODE must be off, dry-run or live, not "${mode}"`);
     return { fixes, messages, summary: 'invalid FIX_MODE' };
@@ -234,7 +243,7 @@ function startFixes_(report, previous, { mode, token, preview }) {
     const exhausted = current[branch].filter((id) => tried[id] && tried[id].attempts >= FIX_MAX_ATTEMPTS && waited(id) && !tried[id].stoppedAt);
     for (const id of exhausted) {
       messages.push(
-        `${MENTION_ALL} Security fix agent stopped for ${id} on ${branch}: it worked on it ${FIX_MAX_ATTEMPTS} times and upstream ${branch} still reports it. ` +
+        `Security fix agent stopped for ${id} on ${branch}: it worked on it ${FIX_MAX_ATTEMPTS} times and upstream ${branch} still reports it. ` +
           `A fixed release may not exist yet, or a pull request may be waiting for review; otherwise fix it by hand. ` +
           `Earlier runs: https://github.com/${FIX_REPO}/actions/workflows/${FIX_WORKFLOW}`,
       );
@@ -245,20 +254,51 @@ function startFixes_(report, previous, { mode, token, preview }) {
   const branches = Object.keys(due);
   const stoppedText = stopped.length ? `stopped for ${stopped.join(' and ')}` : '';
   const list = (names) => names.map((branch) => `${due[branch].join(', ')} on ${branch}`).join(' and ');
-  if (!branches.length) return { fixes, messages, summary: stoppedText || 'nothing new' };
-  if (preview) return { fixes, messages, summary: [`would start for ${list(branches)} (${mode})`, stoppedText].filter(Boolean).join('; ') };
+  const summarize = (parts) => parts.concat(stoppedText).filter(Boolean).join('; ');
+  if (!branches.length) {
+    report.fixUntried = true;
+    return { fixes, messages, summary: stoppedText || 'nothing new' };
+  }
+  const wouldStart = () => {
+    const waiting = branches.slice(1);
+    return { fixes, messages, summary: summarize([`would start for ${list(branches.slice(0, 1))} (${mode})`, waiting.length ? `waiting: ${list(waiting)}` : '']) };
+  };
   if (!token) {
+    if (preview) {
+      report.fixUntried = true;
+      return wouldStart();
+    }
     report.errors.push('Fix agent: missing FIX_DISPATCH_TOKEN script property');
     return { fixes, messages, summary: 'missing token' };
   }
-  // One run per branch. Runs for different branches do not wait for each other. A start that fails, even by a network
-  // error, does not stop the others, so the attempts of the runs already started are saved.
-  const started = [];
+  // One fix run at a time: agents running together share the model's tokens-per-minute limit, which failed the runs
+  // started together on 2026-12-15 and 2026-12-21. While any run is going, including one started by hand, none starts.
+  let going;
+  try {
+    going = runningFix_(token);
+  } catch (error) {
+    report.errors.push(`Fix agent: checking for a run in progress failed: ${error.message}`);
+    return { fixes, messages, summary: summarize([`waiting: ${list(branches)}`]) };
+  }
+  if (going) {
+    report.fixUntried = true;
+    const since = going.run_started_at || going.created_at;
+    if (since && Date.parse(report.scannedAt) - Date.parse(since) > FIX_STUCK_MS) {
+      report.errors.push(`Fix agent: run ${going.id} has not finished since ${formatTime_(since)}; no fix starts until it finishes or is cancelled`);
+    }
+    return { fixes, messages, summary: summarize([`${preview ? 'would wait' : 'waiting'} for run ${going.id}: ${list(branches)}`]) };
+  }
+  if (preview) return wouldStart();
+  // The first due branch starts, main first. A start GitHub refused (HTTP 4xx) gives the next branch the slot. After a
+  // network or server error the run may have started anyway, so the rest wait for the next check. Branches that wait
+  // keep their advisories due: main for the next run, a release branch for its next audit.
+  let started = null;
   const failed = [];
   for (const branch of branches) {
+    let status = 0;
     let problem = '';
     try {
-      const status = dispatchFix_(token, { advisories: due[branch].join(','), baseBranch: branch, dryRun: mode === 'dry-run', force: false });
+      status = dispatchFix_(token, { advisories: due[branch].join(','), baseBranch: branch, dryRun: mode === 'dry-run', force: false });
       if (status !== 204) problem = ` with HTTP ${status}`;
     } catch (error) {
       problem = `: ${error.message}`;
@@ -266,20 +306,26 @@ function startFixes_(report, previous, { mode, token, preview }) {
     if (problem) {
       report.errors.push(`Fix agent: starting the workflow for ${branch} failed${problem}`);
       failed.push(branch);
-      continue;
+      if (status >= 400 && status < 500) continue;
+      break;
     }
     for (const id of due[branch]) {
       const tried = fixes[branch][id];
       fixes[branch][id] = { lastStartedAt: report.scannedAt, attempts: (tried ? tried.attempts : 0) + 1, mode };
     }
-    started.push(branch);
+    started = branch;
+    break;
   }
-  const summary = [
-    started.length ? `started for ${list(started)} (${mode})` : '',
-    failed.length ? `start failed for ${failed.join(', ')}` : '',
-    stoppedText,
-  ];
-  return { fixes, messages, summary: summary.filter(Boolean).join('; ') };
+  const waiting = branches.filter((branch) => branch !== started && failed.indexOf(branch) < 0);
+  return {
+    fixes,
+    messages,
+    summary: summarize([
+      started ? `started for ${list([started])} (${mode})` : '',
+      failed.length ? `start failed for ${failed.join(', ')}` : '',
+      waiting.length ? `waiting: ${list(waiting)}` : '',
+    ]),
+  };
 }
 
 /** Fix attempts by branch, then advisory. Older state kept main's advisories at the top level. */
@@ -445,6 +491,15 @@ function dispatchFix_(token, { advisories, ref, baseBranch, dryRun, force }) {
   }).getResponseCode();
 }
 
+/**
+ * The newest fix agent run that has not finished (queued, waiting for its concurrency group or in progress), or null.
+ * Only the newest 20 runs are read; an older one still going would need 20 newer runs.
+ */
+function runningFix_(token) {
+  const runs = github_(`repos/${FIX_REPO}/actions/workflows/${FIX_WORKFLOW}/runs?per_page=20`, { token }).workflow_runs || [];
+  return runs.find((run) => run.status !== 'completed') || null;
+}
+
 /** Upstream main just before #5711, which still had two critical handlebars advisories. */
 function testFixDispatch() {
   requireScopes_();
@@ -466,9 +521,10 @@ function testFixDispatch() {
 }
 
 /**
- * Audits main and every release branch, and inspects failed PR Builder runs. report.branches holds each branch's
- * commit and findings, null when its scan failed. report.listed is upstream's branch list, or null when it could not
- * be read; the branches known from the last scan are audited then.
+ * Audits main and the next release branch in turn, and inspects failed PR Builder runs. report.branches holds each
+ * audited branch's commit and findings, null when its scan failed; report.release is the release branch audited.
+ * report.listed is upstream's branch list, or null when it could not be read; the turn then goes by the branches known
+ * from earlier runs.
  */
 function scan_({ token, previous, started }) {
   const report = {
@@ -488,7 +544,9 @@ function scan_({ token, previous, started }) {
     report.errors.push(`Branch list: ${error.message}`);
     branches = branchOrder_(Object.keys(alertState_(previous)));
   }
-  for (const branch of branches) {
+  // main in every run; the release branches one per run, in turn, so each is audited less often than main.
+  report.release = nextReleaseBranch_(branches, previous.lastReleaseScan);
+  for (const branch of branches.filter((name) => name === MAIN || name === report.release)) {
     const scan = (report.branches[branch] = { sha: null, findings: null });
     try {
       const commit = github_(`repos/${UPSTREAM}/commits/${branch}`, { token });
@@ -576,6 +634,18 @@ function upstreamBranches_(token) {
     if (data.length < 100) return branchOrder_(names);
   }
   throw new Error('Pagination limit reached for branches');
+}
+
+/**
+ * The release branch to audit in this run: the one after the last audited, in version order, starting again from the
+ * oldest after the newest. null when there is none.
+ */
+function nextReleaseBranch_(branches, last) {
+  const release = branches.filter((branch) => branch !== MAIN);
+  if (!release.length) return null;
+  // The last audited branch may be gone; its place in the version order still decides which comes next.
+  const order = branchOrder_(release.indexOf(last) < 0 && last ? release.concat(last) : release).slice(1);
+  return order[(order.indexOf(last) + 1) % order.length];
 }
 
 /** main, then the release branches among names, ordered by version (1.9.x before 1.10.x). Other names are left out. */
@@ -763,13 +833,10 @@ function advisoryIds(log) {
   return Object.keys(ids).sort();
 }
 
-// Google Chat's mention of every member of the space, for alerts someone has to act on.
-const MENTION_ALL = '<users/all>';
-
 /**
- * Plans the Chat messages for a scan. Alerts about an advisory on a branch mention everyone: the fix agent may not run
- * or post for it (disabled, held back by its limits, or failing to start). State is kept per branch, but an advisory
- * that several branches report at once is one message naming them all.
+ * Plans the Chat messages for a scan. None of them mention anyone: only the fix agent's messages about a pull request
+ * to review mention everyone. State is kept per branch, but an advisory that the branches audited in one run report
+ * (main and one release branch) is one message naming them both.
  */
 function planNotifications_(report, previous) {
   const state = JSON.parse(JSON.stringify(previous || {}));
@@ -831,12 +898,12 @@ function planNotifications_(report, previous) {
   for (const key of Object.keys(alerts)) {
     const { kind, finding, places } = alerts[key];
     const text = advisoryMessage_(finding, places);
-    if (kind === 'new') messages.push(`${MENTION_ALL} ${text}`);
-    else if (kind === 'changed') messages.push(`${MENTION_ALL} Advisory details changed since the last alert.\n\n${text}`);
+    if (kind === 'new') messages.push(text);
+    else if (kind === 'changed') messages.push(`Advisory details changed since the last alert.\n\n${text}`);
     else {
       const first = places.map((place) => place.firstReportedAt).sort()[0];
       messages.push(
-        `${MENTION_ALL} Reminder: still not fixed on upstream ${places.map((place) => place.branch).join(', ')}. ` +
+        `Reminder: still not fixed on upstream ${places.map((place) => place.branch).join(', ')}. ` +
           `First reported ${formatTime_(first)}.\n\n${text}`,
       );
     }
@@ -852,7 +919,15 @@ function planNotifications_(report, previous) {
     }
     for (const key of keys) state.seen[key] = report.scannedAt;
   }
-  const errors = report.errors.slice().sort();
+  // An error this run could not have seen again stands until a run can: a release branch's scan error until its next
+  // audit, and the fix agent's errors until a start is tried. Neither is reported as recovered or posted again in
+  // between. A FIX_MODE error is checked every run.
+  const carried = (state.errors || []).filter((error) => {
+    const scan = /^Scan of (\S+): /.exec(error);
+    if (scan) return !report.branches[scan[1]] && !forgotten_(report, scan[1]);
+    return report.fixUntried && error.startsWith('Fix agent: ') && !error.startsWith('Fix agent: FIX_MODE');
+  });
+  const errors = report.errors.concat(carried.filter((error) => report.errors.indexOf(error) < 0)).sort();
   if (errors.length && JSON.stringify(errors) !== JSON.stringify(state.errors || [])) {
     messages.push(`Security monitor could not complete all checks:\n${errors.join('\n')}\nThis is not a clean scan.`);
   } else if (!errors.length && state.errors && state.errors.length) {
@@ -860,6 +935,7 @@ function planNotifications_(report, previous) {
   }
   state.errors = errors;
   state.lastScan = report.scannedAt;
+  state.lastReleaseScan = report.release || null;
   if (report.runCache) state.runCache = report.runCache;
   return { messages, state };
 }

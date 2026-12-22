@@ -1027,16 +1027,21 @@ test("Codex waits for Azure's one-minute rate limit to renew, well within the ag
   assert.equal(steps[codex].with["codex-version"], "0.160.0", "check Codex's retry delays and config layers again when this changes");
 });
 
-test("Chat messages that need someone to act mention everyone in the space", () => {
-  const mention = ["pr_open", "pr_updated", "needs_review", "marker_update", "waiting_for_release", "failed"];
-  // Nothing to act on, or reported elsewhere: the monitor mentions everyone about the advisory itself.
-  const quiet = ["pr_exists", "not_reported", "cooldown", "daily_limit", "token_budget", "token_budget_reached"];
-  for (const status of mention) assert.match(chatText({ status, advisories: HB1 }), new RegExp(`^<users/all> ThunderID security fix agent: ${HB1}\n`), status);
+test("only Chat messages about a pull request to review mention everyone; failures and the rest mention no one", () => {
+  const everyone = ["pr_open", "pr_updated"];
+  const quiet = ["needs_review", "marker_update", "failed", "waiting_for_release", "pr_exists", "not_reported", "cooldown", "daily_limit", "token_budget", "token_budget_reached"];
+  for (const status of everyone) assert.match(chatText({ status, advisories: HB1 }), new RegExp(`^<users/all> ThunderID security fix agent: ${HB1}\n`), status);
   for (const status of quiet) assert.match(chatText({ status, advisories: HB1 }), /^ThunderID security fix agent:/, status);
   const statuses = readFileSync(join(here, "publish.mjs"), "utf8").match(/const STATUS_TEXT = \{([\s\S]*?)\n\};/)[1].match(/^  (\w+):/gm).map((key) => key.trim().slice(0, -1));
-  assert.deepEqual([...statuses].sort(), [...mention, ...quiet].sort(), "every outcome is placed on purpose");
+  assert.deepEqual([...statuses].sort(), [...everyone, ...quiet].sort(), "every outcome is placed on purpose");
   assert.equal(chatText({ status: "pr_open", advisories: HB1, url: "https://pr/1", detail: "Agent: 1 tokens." }),
     `<users/all> ThunderID security fix agent: ${HB1}\nOpened a pull request. Review it before it is merged.\nhttps://pr/1\n\nAgent: 1 tokens.`);
+});
+
+test("a push or pull request step that was cancelled is reported as failed, never as an opened pull request", () => {
+  const steps = workflowYaml().jobs.publish.steps;
+  const status = "${{ (contains(fromJSON('[\"failure\",\"cancelled\"]'), steps.push.outcome) || contains(fromJSON('[\"failure\",\"cancelled\"]'), steps.pr.outcome)) && 'failed' || steps.decide.outputs.status }}";
+  for (const name of ["Notify Google Chat", "Save the run summary"]) assert.equal(steps.find((s) => s.name === name).env.STATUS, status, name);
 });
 
 test("the prompt asks for the complete fix the skill describes, even when it needs a maintainer", () => {

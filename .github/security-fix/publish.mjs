@@ -33,9 +33,9 @@ const UNKNOWN_RUN_TOKENS = 450_000;
 // Outcomes that exist to stop repeated runs. The Apps Script monitor reports cooldown and daily-limit skips once a
 // day; the budget step reports the token budget.
 const SILENT_STATUSES = ["cooldown", "daily_limit", "token_budget"];
-// Outcomes that need someone to act: a pull request to review, a fix for a maintainer, or no fix yet. Their Chat
-// messages mention everyone in the space.
-const MENTION_STATUSES = ["pr_open", "pr_updated", "needs_review", "marker_update", "waiting_for_release", "failed"];
+// Outcomes with a pull request ready for review. Their Chat messages mention everyone in the space; the others
+// mention no one.
+const MENTION_STATUSES = ["pr_open", "pr_updated"];
 // What a maintainer does with a branch that needs review. Placed before the other reasons, which Chat may cut.
 const TRACKING_STEP = "If it adds an override, create the tracking issue the fix-npm-vulnerability skill asks for and add it as a `# Tracking:` line.";
 const REVIEW_STEPS = `Review the branch. ${TRACKING_STEP} Then open the pull request from the link.`;
@@ -667,7 +667,7 @@ async function uncheckForwardPortTargets(pr, { attempts, delay }) {
 }
 
 /**
- * The Chat message for an outcome; one that needs someone to act starts by mentioning everyone in the space. It names
+ * The Chat message for an outcome; one with a pull request to review starts by mentioning everyone in the space. It names
  * the base branch of a fix; a message about every branch, such as the daily token budget, has none.
  */
 export function chatText({ status, advisories, url, detail, baseBranch }) {

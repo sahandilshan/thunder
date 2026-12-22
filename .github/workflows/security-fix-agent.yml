@@ -10,7 +10,8 @@ run-name: "Security fix: ${{ inputs.advisories }} on ${{ inputs.base_branch }}${
 # pull request. Limits: an advisory is not retried on a branch within 20 hours in the same mode, the agent does not
 # start once it ran SECURITY_FIX_DAILY_LIMIT (default 6) times in 24 hours or its tokens in 24 hours reach
 # SECURITY_FIX_DAILY_TOKEN_BUDGET (default 1,000,000), counting every branch, and the agent job stops after 15 minutes.
-# Runs for different branches that start together each pass these checks before the others count.
+# Runs for different branches that start together (only runs started by hand do) each pass these checks before the
+# others count.
 
 on:
   workflow_dispatch:
@@ -40,8 +41,8 @@ permissions:
   contents: read
 
 # Runs for one base branch do not overlap, because each builds on the agent's open pull request into that branch. GitHub
-# keeps one of them waiting at most: a newer one replaces it. Runs for different branches share nothing but the run
-# limits, so the monitor can start them together.
+# keeps one of them waiting at most: a newer one replaces it. Runs for different branches share the run limits and the
+# model's tokens-per-minute limit, so the monitor starts one only when no other run is going.
 concurrency:
   group: security-fix-agent-${{ inputs.base_branch }}
   cancel-in-progress: false
@@ -452,7 +453,7 @@ jobs:
         if: always() && !inputs.dry_run && steps.decide.outcome == 'success' && steps.decide.outputs.notify == 'true'
         env:
           GOOGLE_CHAT_SECURITY_WEBHOOK: ${{ secrets.GOOGLE_CHAT_SECURITY_WEBHOOK }}
-          STATUS: ${{ (steps.push.outcome == 'failure' || steps.pr.outcome == 'failure') && 'failed' || steps.decide.outputs.status }}
+          STATUS: ${{ (contains(fromJSON('["failure","cancelled"]'), steps.push.outcome) || contains(fromJSON('["failure","cancelled"]'), steps.pr.outcome)) && 'failed' || steps.decide.outputs.status }}
           ADVISORIES: ${{ steps.decide.outputs.advisories }}
           BASE_BRANCH: ${{ inputs.base_branch }}
           URL: ${{ steps.pr.outputs.url || steps.push.outputs.url || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
@@ -494,7 +495,7 @@ jobs:
         if: always() && steps.decide.outcome == 'success'
         continue-on-error: true
         env:
-          STATUS: ${{ (steps.push.outcome == 'failure' || steps.pr.outcome == 'failure') && 'failed' || steps.decide.outputs.status }}
+          STATUS: ${{ (contains(fromJSON('["failure","cancelled"]'), steps.push.outcome) || contains(fromJSON('["failure","cancelled"]'), steps.pr.outcome)) && 'failed' || steps.decide.outputs.status }}
           URL: ${{ steps.pr.outputs.url || steps.push.outputs.url }}
           DRY_RUN: ${{ inputs.dry_run }}
           FORCE: ${{ inputs.force }}
