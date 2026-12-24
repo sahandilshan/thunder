@@ -273,6 +273,29 @@ overrides:
   # Added 2026-10-24. Remove once @codecov/bundler-plugin-core requires zod >=4.6.6.
   # Tracking: https://github.com/thunder-id/thunderid/issues/6036
   '@codecov/bundler-plugin-core>zod': '>=4.6.6 <5'
+  # JUSTIFICATION: Fixes GHSA-42h4-gpjh-8xhf (excessive CPU use in removeSubsets) and
+  # GHSA-67qx-9g9r-35qr (nested feed items multiply media objects). Enters through docs >
+  # @docusaurus/core@3.9.2 > @docusaurus/bundler@3.9.2 > cssnano@6.1.2 >
+  # cssnano-preset-default@6.1.2 > postcss-svgo@6.0.3 > svgo@3.3.5 > css-select@5.2.2 >
+  # domutils@4.1.2, and @docusaurus/core@3.9.2 > html-webpack-plugin@5.6.7 >
+  # pretty-error@4.0.0 > renderkid@3.0.0 > css-select@4.3.0 / htmlparser2@6.1.0 > domutils@4.1.2.
+  # @docusaurus/plugin-content-blog@3.9.2 > cheerio@1.0.0-rc.12 also requires domutils ^3.0.1.
+  # No patched 2.x or 3.x exists; Docusaurus 3.10.2 still pins this Cheerio release, and
+  # css-select 4.x/5.x and htmlparser2 6.x/8.x/10.x exclude domutils 4.x. The override crosses
+  # their declared major ranges and needs compatibility review.
+  # Added 2026-12-24. Remove once these Docusaurus consumers require domutils >=4.1.0.
+  domutils@>=1.3.0 <=4.0.2: '>=4.1.0 <5'
+  # JUSTIFICATION: Fixes GHSA-wp8c-jm64-5g84 (crash on consecutive low surrogates). Enters
+  # through docs > @docusaurus/core@3.9.2 > @docusaurus/mdx-loader@3.9.2 > rehype-raw@7.0.0 >
+  # hast-util-raw@9.1.0 > parse5@8.1.1, @docusaurus/plugin-content-blog@3.9.2 >
+  # cheerio@1.0.0-rc.12 > parse5-htmlparser2-tree-adapter@7.1.0 > parse5@8.1.1, and
+  # @scalar/api-reference-react@0.9.38 > @scalar/api-reference@1.57.2 >
+  # @scalar/code-highlight@0.3.4 > rehype-parse@9.0.1 > hast-util-from-html@2.0.3 > parse5@8.1.1.
+  # Frontend tests also use jsdom@27.0.1 > parse5@8.1.1, whose ^8.0.0 range accepts the fix.
+  # No patched 7.x exists. Docusaurus 3.10.2 still pins cheerio@1.0.0-rc.12, whose ^7.0.0
+  # range and tree adapter exclude parse5 8.x; upgrading hast utilities alone leaves it affected.
+  # Added 2026-12-24. Remove once Cheerio, its tree adapter and hast utilities require parse5 >=8.1.1.
+  parse5@>=7.0.0 <8.1.1: '>=8.1.1 <9'
 
 packageExtensions:
   '@hookform/resolvers':
@@ -315,7 +338,7 @@ auditConfig:
     # JUSTIFICATION: http-cache-semantics max-stale handling can disclose a cached response to
     # another user of a shared cache. Transitive via docs -> @docusaurus/core -> update-notifier ->
     # latest-version -> package-json -> got -> cacheable-request. No patched release exists on npm
-    # yet (the advisory lists "Patched: None"; 4.2.0 is the latest), and the latest Docusaurus
+    # yet (the advisory lists "Patched: None"; 4.3.0 is the latest), and the latest Docusaurus
     # (3.10.2) still depends on update-notifier, so neither an upgrade nor an override can fix it.
     # Not exploitable here: the only use is the Docusaurus CLI's own update check on a developer
     # machine or CI runner, never a cache shared between users. Revisit once http-cache-semantics
